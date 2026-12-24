@@ -9,11 +9,13 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import org.fossify.gallery.interfaces.DateTakensDao
 import org.fossify.gallery.interfaces.DirectoryDao
 import org.fossify.gallery.interfaces.FavoritesDao
+import org.fossify.gallery.interfaces.FileHashDao
 import org.fossify.gallery.interfaces.MediumDao
 import org.fossify.gallery.interfaces.WidgetsDao
 import org.fossify.gallery.models.DateTaken
 import org.fossify.gallery.models.Directory
 import org.fossify.gallery.models.Favorite
+import org.fossify.gallery.models.FileHash
 import org.fossify.gallery.models.Medium
 import org.fossify.gallery.models.MediumFts
 import org.fossify.gallery.models.Widget
@@ -25,9 +27,10 @@ import org.fossify.gallery.models.Widget
         MediumFts::class,
         Widget::class,
         DateTaken::class,
-        Favorite::class
+        Favorite::class,
+        FileHash::class
     ],
-    version = 11,
+    version = 12,
     exportSchema = false
 )
 abstract class GalleryDatabase : RoomDatabase() {
@@ -41,6 +44,8 @@ abstract class GalleryDatabase : RoomDatabase() {
     abstract fun DateTakensDao(): DateTakensDao
 
     abstract fun FavoritesDao(): FavoritesDao
+
+    abstract fun FileHashDao(): FileHashDao
 
     companion object {
         @Volatile
@@ -82,7 +87,8 @@ abstract class GalleryDatabase : RoomDatabase() {
                         MIGRATION_7_8,
                         MIGRATION_8_9,
                         MIGRATION_9_10,
-                        MIGRATION_10_11
+                        MIGRATION_10_11,
+                        MIGRATION_11_12
                     )
                     .build()
                     .also { db = it }
@@ -149,6 +155,7 @@ abstract class GalleryDatabase : RoomDatabase() {
 
         private const val DB_VERSION_10 = 10
         private const val DB_VERSION_11 = 11
+        private const val DB_VERSION_12 = 12
 
         private val MIGRATION_10_11 = object : Migration(DB_VERSION_10, DB_VERSION_11) {
             override fun migrate(database: SupportSQLiteDatabase) {
@@ -157,6 +164,17 @@ abstract class GalleryDatabase : RoomDatabase() {
                 rebuildDateTakensTable(database)
                 rebuildFavoritesTable(database)
                 createMediaFtsTableAndTriggers(database)
+            }
+        }
+
+        private val MIGRATION_11_12 = object : Migration(DB_VERSION_11, DB_VERSION_12) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `file_hashes` (`full_path` TEXT NOT NULL COLLATE NOCASE, " +
+                        "`size` INTEGER NOT NULL, `last_modified` INTEGER NOT NULL, " +
+                        "`last_changed` INTEGER NOT NULL, `quick_hash` TEXT NOT NULL, `full_hash` TEXT, " +
+                        "PRIMARY KEY(`full_path`))"
+                )
             }
         }
 

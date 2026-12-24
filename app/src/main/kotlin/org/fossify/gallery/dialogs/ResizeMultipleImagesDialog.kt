@@ -2,9 +2,17 @@ package org.fossify.gallery.dialogs
 
 import android.graphics.Point
 import androidx.appcompat.app.AlertDialog
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.max
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.fossify.commons.activities.BaseSimpleActivity
 import org.fossify.commons.extensions.*
-import org.fossify.commons.helpers.ensureBackgroundThread
 import org.fossify.gallery.R
 import org.fossify.gallery.databinding.DialogResizeMultipleImagesBinding
 import org.fossify.gallery.extensions.ensureWriteAccess
@@ -12,6 +20,8 @@ import org.fossify.gallery.extensions.rescanPathsAndUpdateLastModified
 import org.fossify.gallery.extensions.resizeImage
 import java.io.File
 import kotlin.math.roundToInt
+import org.fossify.gallery.extensions.showResizeError
+import org.fossify.gallery.helpers.GalleryDispatchers
 
 private const val DEFAULT_RESIZE_FACTOR = "75"
 
@@ -23,6 +33,7 @@ class ResizeMultipleImagesDialog(
 ) {
 
     private var dialog: AlertDialog? = null
+    private var resizingJob: Job? = null
     private val binding = DialogResizeMultipleImagesBinding.inflate(activity.layoutInflater)
     private val progressView = binding.resizeProgress
     private val resizeFactorEditText = binding.resizeFactorEditText
@@ -43,7 +54,13 @@ class ResizeMultipleImagesDialog(
                     alertDialog.showKeyboard(resizeFactorEditText)
 
                     val positiveButton = alertDialog.getButton(AlertDialog.BUTTON_POSITIVE)
-                    val negativeButton = alertDialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+                    alertDialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener {
+                        cancelResizing()
+                    }
+                    alertDialog.setOnCancelListener {
+                        resizingJob?.cancel()
+                    }
+
                     positiveButton.setOnClickListener {
                         val resizeFactorText = resizeFactorEditText.text?.toString()
                         if (resizeFactorText.isNullOrEmpty() || resizeFactorText.toInt() !in 10..90) {
@@ -54,7 +71,7 @@ class ResizeMultipleImagesDialog(
                         val resizeFactor = resizeFactorText.toFloat().div(100)
 
                         alertDialog.setCanceledOnTouchOutside(false)
-                        arrayOf(binding.resizeFactorInputLayout, positiveButton, negativeButton).forEach {
+                        arrayOf(binding.resizeFactorInputLayout, positiveButton).forEach {
                             it.isEnabled = false
                             it.alpha = 0.6f
                         }
@@ -64,56 +81,76 @@ class ResizeMultipleImagesDialog(
             }
     }
 
+    /** Lets the images that are just being resized finish, closing the dialog is up to the job if there is any. */
+    private fun cancelResizing() {
+        val job = resizingJob
+        if (job == null) {
+            dialog?.dismiss()
+        } else {
+            dialog?.getButton(AlertDialog.BUTTON_NEGATIVE)?.isEnabled = false
+            job.cancel()
+        }
+    }
+
     private fun resizeImages(factor: Float) {
         progressView.show()
-        with(activity) {
-            val newSizes = imageSizes.map {
-                val width = (it.x * factor).roundToInt()
-                val height = (it.y * factor).roundToInt()
-                Point(width, height)
+        activity.ensureWriteAccess(imagePaths.first().getParentPath()) {
+            // the finished images have to be rescanned even if the activity gets closed
+            resizingJob = GalleryDispatchers.appScope.launch {
+                val resizedPaths = Collections.synchronizedMap(LinkedHashMap<String, Long>())
+                try {
+                    resizeAll(factor, resizedPaths)
+                    showResult(imagePaths.size - resizedPaths.size)
+                } finally {
+                    withContext(NonCancellable) {
+                        finishResizing(HashMap(resizedPaths))
+                    }
+                }
             }
+        }
+    }
 
-            val parentPath = imagePaths.first().getParentPath()
-            val pathsToRescan = arrayListOf<String>()
-            val pathLastModifiedMap = mutableMapOf<String, Long>()
+    private suspend fun resizeAll(factor: Float, resizedPaths: MutableMap<String, Long>) = coroutineScope {
+        val processedCount = AtomicInteger()
+        imagePaths.forEachIndexed { index, path ->
+            // only a few images are decoded at once, no matter how many got selected
+            launch(GalleryDispatchers.batchFiles) {
+                val size = imageSizes[index]
+                val newSize = Point((size.x * factor).roundToInt(), (size.y * factor).roundToInt())
+                val lastModified = File(path).lastModified()
+                try {
+                    activity.resizeImage(path, path, newSize)
+                    resizedPaths[path] = lastModified
+                } catch (e: OutOfMemoryError) {
+                    activity.toast(org.fossify.commons.R.string.out_of_memory_error)
+                } catch (e: Exception) {
+                    activity.showResizeError(e)
+                }
 
-            ensureWriteAccess(parentPath) {
-                ensureBackgroundThread {
-                    for (i in imagePaths.indices) {
-                        val path = imagePaths[i]
-                        val size = newSizes[i]
-                        val lastModified = File(path).lastModified()
+                val processed = processedCount.incrementAndGet()
+                withContext(Dispatchers.Main) {
+                    progressView.progress = max(progressView.progress, processed)
+                }
+            }
+        }
+    }
 
-                        try {
-                            resizeImage(path, path, size) {
-                                if (it) {
-                                    pathsToRescan.add(path)
-                                    pathLastModifiedMap[path] = lastModified
-                                    runOnUiThread {
-                                        progressView.progress = i + 1
-                                    }
-                                }
-                            }
-                        } catch (e: OutOfMemoryError) {
-                            toast(org.fossify.commons.R.string.out_of_memory_error)
-                        } catch (e: Exception) {
-                            showErrorToast(e)
-                        }
-                    }
+    private fun showResult(failureCount: Int) {
+        if (failureCount > 0) {
+            activity.toast(
+                activity.resources.getQuantityString(R.plurals.failed_to_resize_images, failureCount, failureCount)
+            )
+        } else {
+            activity.toast(R.string.images_resized_successfully)
+        }
+    }
 
-                    val failureCount = imagePaths.size - pathsToRescan.size
-                    if (failureCount > 0) {
-                        toast(resources.getQuantityString(R.plurals.failed_to_resize_images, failureCount, failureCount))
-                    } else {
-                        toast(R.string.images_resized_successfully)
-                    }
-
-                    rescanPathsAndUpdateLastModified(pathsToRescan, pathLastModifiedMap) {
-                        activity.runOnUiThread {
-                            dialog?.dismiss()
-                            callback.invoke()
-                        }
-                    }
+    private fun finishResizing(resizedPaths: Map<String, Long>) {
+        activity.rescanPathsAndUpdateLastModified(ArrayList(resizedPaths.keys), resizedPaths) {
+            activity.runOnUiThread {
+                if (!activity.isDestroyed) {
+                    dialog?.dismiss()
+                    callback.invoke()
                 }
             }
         }

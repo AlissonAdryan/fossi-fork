@@ -9,6 +9,7 @@ import android.util.SparseIntArray
 import android.view.Menu
 import android.view.ViewGroup
 import android.widget.ImageView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.content.res.AppCompatResources
 import androidx.core.content.ContextCompat
@@ -96,6 +97,7 @@ import org.fossify.gallery.helpers.RECYCLE_BIN
 import org.fossify.gallery.helpers.ROUNDED_CORNERS_BIG
 import org.fossify.gallery.helpers.ROUNDED_CORNERS_NONE
 import org.fossify.gallery.helpers.ROUNDED_CORNERS_SMALL
+import org.fossify.gallery.helpers.RecycleBinCleaner
 import org.fossify.gallery.helpers.SHOW_ALL
 import org.fossify.gallery.helpers.SHOW_FAVORITES
 import org.fossify.gallery.helpers.SHOW_RECYCLE_BIN
@@ -159,6 +161,8 @@ class MediaAdapter(
     private var showVideoDurationConfig = config.showThumbnailVideoDuration
     private var fileRoundedCorners = config.fileRoundedCorners
     private var itemPaddingPx = if (config.thumbnailSpacing <= 1) config.thumbnailSpacing else 0
+    private val showBinDaysLeft = path == RECYCLE_BIN && RecycleBinCleaner.isEnabled(activity)
+    private val binDaysLeftLabels = arrayOfNulls<String>(RecycleBinCleaner.RETENTION_DAYS + 1)
     private var roundedCornersMode = computeRoundedCornersMode()
     private var roundedCornerRadiusPx = computeCornerRadiusPx(roundedCornersMode)
     val bucketSizePx: Int = computeBucketSizePx()
@@ -845,23 +849,33 @@ class MediaAdapter(
     }
 
     private fun askConfirmDelete() {
-        val itemsCnt = selectedKeys.size
         val selectedMedia = getSelectedItems()
-        val firstPath = selectedMedia.first().path
-        val fileDirItem = selectedMedia.first().toFileDirItem()
-        val size = fileDirItem.getProperSize(activity, countHidden = true).formatSize()
-        val itemsAndSize = if (itemsCnt == 1) {
-            fileDirItem.mediaStoreId = selectedMedia.first().mediaStoreId
-            "\"${firstPath.getFilenameFromPath()}\" ($size)"
-        } else {
-            val fileDirItems = ArrayList<FileDirItem>(selectedMedia.size)
-            selectedMedia.forEach { medium ->
-                val curFileDirItem = medium.toFileDirItem()
-                fileDirItems.add(curFileDirItem)
+        if (selectedMedia.isEmpty()) {
+            return
+        }
+
+        ensureBackgroundThread {
+            // the size is unknown if the media was not sorted by it, checking the files is slow then
+            val size = selectedMedia.sumByLong { medium ->
+                medium.size.takeIf { it > 0L } ?: medium.toFileDirItem().getProperSize(activity, countHidden = true)
             }
-            val fileSize = fileDirItems.sumByLong { it.getProperSize(activity, countHidden = true) }.formatSize()
+
+            activity.runOnUiThread {
+                if (!activity.isDestroyed) {
+                    showDeleteDialog(selectedMedia, size)
+                }
+            }
+        }
+    }
+
+    private fun showDeleteDialog(selectedMedia: List<Medium>, size: Long) {
+        val itemsCnt = selectedMedia.size
+        val firstPath = selectedMedia.first().path
+        val itemsAndSize = if (itemsCnt == 1) {
+            "\"${firstPath.getFilenameFromPath()}\" (${size.formatSize()})"
+        } else {
             val deleteItemsString = resources.getQuantityString(org.fossify.commons.R.plurals.delete_items, itemsCnt, itemsCnt)
-            "$deleteItemsString ($fileSize)"
+            "$deleteItemsString (${size.formatSize()})"
         }
 
         val isRecycleBin = firstPath.startsWith(activity.recycleBinPath)
@@ -1030,18 +1044,8 @@ class MediaAdapter(
 
     private fun bindMediaLabels(itemBinding: MediaItemBinding, medium: Medium, isVideo: Boolean) {
         itemBinding.apply {
-            if (showFileTypes && (medium.isGIF() || medium.isRaw() || medium.isSVG())) {
-                fileType?.setText(
-                    when (medium.type) {
-                        TYPE_GIFS -> R.string.gif
-                        TYPE_RAWS -> R.string.raw
-                        else -> R.string.svg
-                    }
-                )
-                fileType?.beVisible()
-            } else {
-                fileType?.beGone()
-            }
+            val binDaysLeftLabel = if (showBinDaysLeft) getBinDaysLeftLabel(medium) else null
+            fileType?.let { bindFileType(it, medium, binDaysLeftLabel) }
 
             val showName = displayFilenames || isListViewType
             mediumName.beVisibleIf(showName)
@@ -1050,12 +1054,37 @@ class MediaAdapter(
                 mediumName.tag = medium.path
             }
 
-            val showVideoDuration = isVideo && showVideoDurationConfig
-            if (showVideoDuration) {
-                videoDuration?.text = DurationFormatCache.format(medium.videoDuration)
+            val showVideoLabel = isVideo && (showVideoDurationConfig || binDaysLeftLabel != null)
+            if (showVideoLabel) {
+                videoDuration?.text = binDaysLeftLabel ?: DurationFormatCache.format(medium.videoDuration)
             }
-            videoDuration?.beVisibleIf(showVideoDuration)
+            videoDuration?.beVisibleIf(showVideoLabel)
         }
+    }
+
+    private fun bindFileType(fileType: TextView, medium: Medium, binDaysLeftLabel: String?) {
+        if (binDaysLeftLabel != null) {
+            fileType.text = binDaysLeftLabel
+            fileType.beVisible()
+        } else if (showFileTypes && (medium.isGIF() || medium.isRaw() || medium.isSVG())) {
+            fileType.setText(
+                when (medium.type) {
+                    TYPE_GIFS -> R.string.gif
+                    TYPE_RAWS -> R.string.raw
+                    else -> R.string.svg
+                }
+            )
+            fileType.beVisible()
+        } else {
+            fileType.beGone()
+        }
+    }
+
+    private fun getBinDaysLeftLabel(medium: Medium): String {
+        val daysLeft = RecycleBinCleaner.getDaysLeft(medium.deletedTS, System.currentTimeMillis())
+        return binDaysLeftLabels[daysLeft]
+            ?: resources.getQuantityString(org.fossify.commons.R.plurals.days, daysLeft, daysLeft)
+                .also { binDaysLeftLabels[daysLeft] = it }
     }
 
     private fun bindMediaThumbnail(itemBinding: MediaItemBinding, medium: Medium) {

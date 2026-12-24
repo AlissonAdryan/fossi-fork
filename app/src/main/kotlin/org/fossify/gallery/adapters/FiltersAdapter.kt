@@ -2,57 +2,74 @@ package org.fossify.gallery.adapters
 
 import android.content.Context
 import android.view.LayoutInflater
-import android.view.View
 import android.view.ViewGroup
+import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.RecyclerView
 import org.fossify.gallery.R
 import org.fossify.gallery.databinding.EditorFilterItemBinding
 import org.fossify.gallery.models.FilterItem
 
-class FiltersAdapter(val context: Context, val filterItems: ArrayList<FilterItem>, val itemClick: (Int) -> Unit) :
-    RecyclerView.Adapter<FiltersAdapter.ViewHolder>() {
+class FiltersAdapter(
+    context: Context,
+    private val filterItems: List<FilterItem>,
+    private val itemClick: (Int) -> Unit
+) : RecyclerView.Adapter<FiltersAdapter.ViewHolder>() {
 
-    private var currentSelection = filterItems.first()
-    private var strokeBackground = context.resources.getDrawable(R.drawable.stroke_background)
-
-    override fun onBindViewHolder(holder: ViewHolder, position: Int) {
-        holder.bindView(filterItems[position])
-    }
+    private var currentPosition = 0
+    private val strokeBackground = ContextCompat.getDrawable(context, R.drawable.stroke_background)
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
         val binding = EditorFilterItemBinding.inflate(LayoutInflater.from(parent.context), parent, false)
         return ViewHolder(binding)
     }
 
-    override fun getItemCount() = filterItems.size
+    override fun onBindViewHolder(holder: ViewHolder, position: Int) {
+        holder.bindView(filterItems[position])
+        holder.updateSelection(position == currentPosition)
+    }
 
-    fun getCurrentFilter() = currentSelection
-
-    private fun setCurrentFilter(position: Int) {
-        val filterItem = filterItems.getOrNull(position) ?: return
-        if (currentSelection != filterItem) {
-            currentSelection = filterItem
-            notifyDataSetChanged()
-            itemClick.invoke(position)
+    override fun onBindViewHolder(holder: ViewHolder, position: Int, payloads: MutableList<Any>) {
+        if (payloads.isEmpty()) {
+            onBindViewHolder(holder, position)
+        } else {
+            holder.updateSelection(position == currentPosition)
         }
     }
 
-    inner class ViewHolder(private val binding: EditorFilterItemBinding) : RecyclerView.ViewHolder(binding.root) {
-        fun bindView(filterItem: FilterItem): View {
-            binding.apply {
-                editorFilterItemLabel.text = filterItem.filter.name
-                editorFilterItemThumbnail.setImageBitmap(filterItem.bitmap)
-                editorFilterItemThumbnail.background = if (getCurrentFilter() == filterItem) {
-                    strokeBackground
-                } else {
-                    null
-                }
+    override fun getItemCount() = filterItems.size
 
-                root.setOnClickListener {
-                    setCurrentFilter(adapterPosition)
-                }
-            }
-            return itemView
+    fun getCurrentFilter() = filterItems[currentPosition]
+
+    private fun setCurrentFilter(position: Int) {
+        if (position == currentPosition || position !in filterItems.indices) {
+            return
         }
+
+        val previousPosition = currentPosition
+        currentPosition = position
+        notifyItemChanged(previousPosition, SELECTION_PAYLOAD)
+        notifyItemChanged(position, SELECTION_PAYLOAD)
+        itemClick(position)
+    }
+
+    inner class ViewHolder(private val binding: EditorFilterItemBinding) : RecyclerView.ViewHolder(binding.root) {
+        init {
+            binding.root.setOnClickListener {
+                setCurrentFilter(bindingAdapterPosition)
+            }
+        }
+
+        fun bindView(filterItem: FilterItem) {
+            binding.editorFilterItemLabel.text = filterItem.filter.name
+            binding.editorFilterItemThumbnail.setImageDrawable(filterItem.thumbnail)
+        }
+
+        fun updateSelection(isSelected: Boolean) {
+            binding.editorFilterItemThumbnail.background = if (isSelected) strokeBackground else null
+        }
+    }
+
+    companion object {
+        private const val SELECTION_PAYLOAD = "selection"
     }
 }

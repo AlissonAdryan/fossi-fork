@@ -3,19 +3,20 @@ package org.fossify.gallery.views
 import android.content.Context
 import android.util.AttributeSet
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
-import android.widget.RelativeLayout
+import kotlin.math.abs
 import org.fossify.gallery.helpers.CLICK_MAX_DISTANCE
 import org.fossify.gallery.helpers.CLICK_MAX_DURATION
 import org.fossify.gallery.helpers.DRAG_THRESHOLD
 
 // handle only one finger clicks, pass other events to the parent view and ignore it when received again
-class InstantItemSwitch(context: Context, attrs: AttributeSet) : RelativeLayout(context, attrs) {
+class InstantItemSwitch(context: Context, attrs: AttributeSet) : View(context, attrs) {
     private var mTouchDownTime = 0L
     private var mTouchDownX = 0f
     private var mTouchDownY = 0f
     private var passTouches = false
-    private var dragThreshold = DRAG_THRESHOLD * context.resources.displayMetrics.density
+    private val dragThreshold = DRAG_THRESHOLD * context.resources.displayMetrics.density
 
     var parentView: ViewGroup? = null
 
@@ -44,24 +45,19 @@ class InstantItemSwitch(context: Context, attrs: AttributeSet) : RelativeLayout(
             MotionEvent.ACTION_UP -> {
                 val diffX = mTouchDownX - event.rawX
                 val diffY = mTouchDownY - event.rawY
-                if (Math.abs(diffX) < CLICK_MAX_DISTANCE && Math.abs(diffY) < CLICK_MAX_DISTANCE && System.currentTimeMillis() - mTouchDownTime < CLICK_MAX_DURATION) {
+                val isShort = System.currentTimeMillis() - mTouchDownTime < CLICK_MAX_DURATION
+                if (abs(diffX) < CLICK_MAX_DISTANCE && abs(diffY) < CLICK_MAX_DISTANCE && isShort) {
                     performClick()
                 }
             }
 
             MotionEvent.ACTION_MOVE -> {
-                if (passTouches) {
-                    return false
-                }
-
                 val diffX = mTouchDownX - event.rawX
                 val diffY = mTouchDownY - event.rawY
-                if (Math.abs(diffX) > dragThreshold || Math.abs(diffY) > dragThreshold) {
-                    if (!passTouches) {
-                        event.action = MotionEvent.ACTION_DOWN
-                        event.setLocation(event.rawX, event.rawY)
-                        parentView?.dispatchTouchEvent(event)
-                    }
+                if (abs(diffX) > dragThreshold || abs(diffY) > dragThreshold) {
+                    event.action = MotionEvent.ACTION_DOWN
+                    event.setLocation(event.rawX, event.rawY)
+                    parentView?.dispatchTouchEvent(event)
                     passTouches = true
                     parentView?.dispatchTouchEvent(event)
                     return false

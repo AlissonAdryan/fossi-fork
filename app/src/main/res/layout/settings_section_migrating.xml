@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical">
+
+    <TextView
+        android:id="@+id/settings_migrating_label"
+        style="@style/SettingsSectionLabelStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/migrating" />
+
+    <LinearLayout
+        android:id="@+id/settings_clear_cache_holder"
+        style="@style/SettingsHolderTextViewStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <org.fossify.commons.views.MyTextView
+            android:id="@+id/settings_clear_cache_label"
+            style="@style/SettingsTextLabelStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/clear_cache" />
+
+        <org.fossify.commons.views.MyTextView
+            android:id="@+id/settings_clear_cache_size"
+            style="@style/SettingsTextValueStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            tools:text="0 B" />
+
+    </LinearLayout>
+
+    <FrameLayout
+        android:id="@+id/settings_export_favorites_holder"
+        style="@style/SettingsHolderTextViewOneLinerStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <org.fossify.commons.views.MyTextView
+            android:id="@+id/settings_export_favorites"
+            style="@style/SettingsTextLabelStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/export_favorite_paths" />
+
+    </FrameLayout>
+
+    <FrameLayout
+        android:id="@+id/settings_import_favorites_holder"
+        style="@style/SettingsHolderTextViewOneLinerStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <org.fossify.commons.views.MyTextView
+            android:id="@+id/settings_import_favorites"
+            style="@style/SettingsTextLabelStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/import_favorite_paths" />
+
+    </FrameLayout>
+
+    <FrameLayout
+        android:id="@+id/settings_export_holder"
+        style="@style/SettingsHolderTextViewOneLinerStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <org.fossify.commons.views.MyTextView
+            android:id="@+id/settings_export"
+            style="@style/SettingsTextLabelStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/export_settings" />
+
+    </FrameLayout>
+
+    <FrameLayout
+        android:id="@+id/settings_import_holder"
+        style="@style/SettingsHolderTextViewOneLinerStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <org.fossify.commons.views.MyTextView
+            android:id="@+id/settings_import"
+            style="@style/SettingsTextLabelStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/import_settings" />
+
+    </FrameLayout>
+
+</LinearLayout>

@@ -458,6 +458,10 @@ class Config(context: Context) : BaseConfig(context) {
         get() = prefs.getBoolean(USE_RECYCLE_BIN, true)
         set(useRecycleBin) = prefs.edit().putBoolean(USE_RECYCLE_BIN, useRecycleBin).apply()
 
+    var autoCleanRecycleBin: Boolean
+        get() = prefs.getBoolean(AUTO_CLEAN_RECYCLE_BIN, true)
+        set(autoCleanRecycleBin) = prefs.edit().putBoolean(AUTO_CLEAN_RECYCLE_BIN, autoCleanRecycleBin).apply()
+
     var bottomActions: Boolean
         get() = prefs.getBoolean(BOTTOM_ACTIONS, true)
         set(bottomActions) = prefs.edit().putBoolean(BOTTOM_ACTIONS, bottomActions).apply()

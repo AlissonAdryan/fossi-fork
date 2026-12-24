@@ -4,7 +4,6 @@ import android.content.Context
 import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
-import java.io.InputStream
 
 /**
  * A non-exhaustive list of all Exif attributes *excluding* dimension related attributes.
@@ -147,14 +146,20 @@ fun ExifInterface.copyNonDimensionAttributesTo(destination: ExifInterface) {
 }
 
 fun Context.readExif(uri: Uri): ExifInterface? {
-    var inputStream: InputStream? = null
     return try {
-        inputStream = contentResolver.openInputStream(uri)
-        ExifInterface(inputStream!!)
+        // seekable, only the needed parts of the file are read
+        contentResolver.openFileDescriptor(uri, "r")?.use { ExifInterface(it.fileDescriptor) }
     } catch (_: Exception) {
         null
-    } finally {
-        inputStream?.close()
+    } ?: readExifFromStream(uri)
+}
+
+/** Some providers can only stream their files. */
+private fun Context.readExifFromStream(uri: Uri): ExifInterface? {
+    return try {
+        contentResolver.openInputStream(uri)?.use { ExifInterface(it) }
+    } catch (_: Exception) {
+        null
     }
 }
 

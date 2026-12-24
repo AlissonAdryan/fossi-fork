@@ -14,6 +14,7 @@ import org.fossify.gallery.helpers.DB_DELETE_BATCH_SIZE
 import org.fossify.gallery.helpers.DB_UPSERT_BATCH_SIZE
 import org.fossify.gallery.models.DirectoryAggregate
 import org.fossify.gallery.models.DirectoryThumbnailRow
+import org.fossify.gallery.models.DuplicateCandidate
 import org.fossify.gallery.models.MediaIdPath
 import org.fossify.gallery.models.MediaSyncMeta
 import org.fossify.gallery.models.Medium
@@ -63,12 +64,12 @@ interface MediumDao {
     @Query("SELECT COUNT(filename) FROM media WHERE deleted_ts != 0")
     fun getDeletedMediaCount(): Long
 
-    @Query(
-        "SELECT id, filename, full_path, parent_path, last_modified, date_taken, size, type, " +
-            "video_duration, is_favorite, deleted_ts, media_store_id FROM media " +
-            "WHERE deleted_ts < :timestmap AND deleted_ts != 0"
-    )
-    fun getOldRecycleBinItems(timestmap: Long): List<Medium>
+    // the lower bound lets the index skip all of the items which are not in the bin
+    @Query("SELECT full_path FROM media WHERE deleted_ts BETWEEN 1 AND :cutoff")
+    fun getExpiredRecycleBinPaths(cutoff: Long): List<String>
+
+    @Query("SELECT full_path FROM media WHERE full_path IN (:paths) AND deleted_ts BETWEEN 1 AND :cutoff")
+    fun filterExpiredRecycleBinPaths(paths: List<String>, cutoff: Long): List<String>
 
     @Query(
         "SELECT id, full_path, last_modified, date_taken, size, type, " +
@@ -136,6 +137,14 @@ interface MediumDao {
 
     @Query("SELECT full_path FROM media WHERE deleted_ts != 0")
     fun getDeletedMediaPaths(): List<String>
+
+    @Query(
+        "SELECT full_path, parent_path, filename, last_modified, size, type, is_favorite, media_store_id FROM media " +
+            "WHERE deleted_ts = 0 AND size IN (" +
+            "SELECT size FROM media WHERE deleted_ts = 0 AND size > 0 GROUP BY size HAVING COUNT(*) > 1" +
+            ") ORDER BY size DESC"
+    )
+    fun getDuplicateCandidates(): List<DuplicateCandidate>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     fun insert(medium: Medium)

@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical">
+
+    <TextView
+        android:id="@+id/settings_thumbnails_label"
+        style="@style/SettingsSectionLabelStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/thumbnails" />
+
+    <FrameLayout
+        android:id="@+id/settings_crop_thumbnails_holder"
+        style="@style/SettingsHolderSwitchStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <org.fossify.commons.views.MyMaterialSwitch
+            android:id="@+id/settings_crop_thumbnails"
+            style="@style/SettingsSwitchStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/crop_thumbnails" />
+
+    </FrameLayout>
+
+    <FrameLayout
+        android:id="@+id/settings_animate_gifs_holder"
+        style="@style/SettingsHolderSwitchStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <org.fossify.commons.views.MyMaterialSwitch
+            android:id="@+id/settings_animate_gifs"
+            style="@style/SettingsSwitchStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/animate_gifs" />
+
+    </FrameLayout>
+
+    <FrameLayout
+        android:id="@+id/settings_file_thumbnail_style_holder"
+        style="@style/SettingsHolderTextViewOneLinerStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <org.fossify.commons.views.MyTextView
+            android:id="@+id/settings_file_thumbnail_style_label"
+            style="@style/SettingsTextLabelStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/file_thumbnail_style" />
+
+    </FrameLayout>
+
+    <LinearLayout
+        android:id="@+id/settings_folder_thumbnail_style_holder"
+        style="@style/SettingsHolderTextViewStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <org.fossify.commons.views.MyTextView
+            android:id="@+id/settings_folder_thumbnail_style_label"
+            style="@style/SettingsTextLabelStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/folder_thumbnail_style" />
+
+        <org.fossify.commons.views.MyTextView
+            android:id="@+id/settings_folder_thumbnail_style"
+            style="@style/SettingsTextValueStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            tools:text="Default" />
+
+    </LinearLayout>
+
+    <include
+        android:id="@+id/settings_thumbnails_divider"
+        layout="@layout/divider" />
+
+</LinearLayout>

@@ -203,6 +203,25 @@
     <string name="deep_zoomable_images">Deep zoomable images</string>
     <string name="show_highest_quality">Show images in the highest possible quality</string>
     <string name="show_recycle_bin_last">Show the recycle bin as the last item on the main screen</string>
+    <string name="auto_clean_recycle_bin">Delete items automatically after 30 days</string>
+
+    <!-- Duplicates -->
+    <string name="find_duplicates">Find duplicates</string>
+    <string name="searching_duplicates">Searching for duplicates… %1$d / %2$d</string>
+    <string name="stop_searching">Stop searching</string>
+    <string name="search_again">Search again</string>
+    <string name="no_duplicates_found">No duplicate files found</string>
+    <string name="select_copies">Select copies</string>
+    <string name="clear_selection">Clear selection</string>
+    <string name="delete_selected_copies">Delete %1$d (%2$s)</string>
+    <string name="duplicate_group_info">%1$s • %2$s each • %3$s can be freed</string>
+    <string name="one_copy_has_to_be_kept">At least one copy has to be kept</string>
+    <string name="changed_duplicates_skipped">Some files were changed in the meantime, they were not deleted</string>
+    <plurals name="duplicates_summary">
+        <item quantity="one">%1$d copy, %2$s can be freed</item>
+        <item quantity="other">%1$d copies, %2$s can be freed</item>
+    </plurals>
+
     <string name="allow_down_gesture">Allow closing the fullscreen view with a down gesture</string>
     <string name="allow_one_to_one_zoom">Allow 1:1 zooming in with two double taps</string>
     <string name="open_videos_on_separate_screen">Play videos on a separate screen with horizontal gestures</string>

@@ -49,8 +49,6 @@ import org.fossify.commons.extensions.handleLockedFolderOpening
 import org.fossify.commons.extensions.isAStorageRootFolder
 import org.fossify.commons.extensions.isExternalStorageManager
 import org.fossify.commons.extensions.isGif
-import org.fossify.commons.extensions.isImageFast
-import org.fossify.commons.extensions.isMediaFile
 import org.fossify.commons.extensions.isRawFast
 import org.fossify.commons.extensions.isSvg
 import org.fossify.commons.extensions.isVideoFast
@@ -86,6 +84,7 @@ import org.fossify.gallery.extensions.emptyTheRecycleBin
 import org.fossify.gallery.extensions.favoritesDB
 import org.fossify.gallery.extensions.fixDateTaken
 import org.fossify.gallery.extensions.getShortcutImage
+import org.fossify.gallery.extensions.getShownMediaFiles
 import org.fossify.gallery.extensions.isThisOrParentFolderHidden
 import org.fossify.gallery.extensions.loadImage
 import org.fossify.gallery.extensions.mediaDB
@@ -749,22 +748,21 @@ class DirectoryAdapter(
     }
 
     private fun copyMoveTo(selectedPaths: Collection<String>, isCopyOperation: Boolean) {
-        val paths = ArrayList<String>()
-        val showHidden = config.shouldShowHidden
-        selectedPaths.forEach {
-            val filter = config.filterMedia
-            File(it).listFiles()?.filter {
-                !File(it.absolutePath).isDirectory &&
-                    it.absolutePath.isMediaFile() && (showHidden || !it.name.startsWith('.')) &&
-                    ((it.isImageFast() && filter and TYPE_IMAGES != 0) ||
-                        (it.isVideoFast() && filter and TYPE_VIDEOS != 0) ||
-                        (it.isGif() && filter and TYPE_GIFS != 0) ||
-                        (it.isRawFast() && filter and TYPE_RAWS != 0) ||
-                        (it.isSvg() && filter and TYPE_SVGS != 0))
-            }?.mapTo(paths) { it.absolutePath }
-        }
+        // listing big folders can take long
+        ensureBackgroundThread {
+            val fileDirItems = selectedPaths
+                .flatMap { activity.getShownMediaFiles(it) }
+                .mapTo(ArrayList()) { FileDirItem(it.absolutePath, it.name) }
 
-        val fileDirItems = paths.map { FileDirItem(it, it.getFilenameFromPath()) } as ArrayList<FileDirItem>
+            activity.runOnUiThread {
+                if (!activity.isDestroyed) {
+                    copyMoveFiles(fileDirItems, isCopyOperation)
+                }
+            }
+        }
+    }
+
+    private fun copyMoveFiles(fileDirItems: ArrayList<FileDirItem>, isCopyOperation: Boolean) {
         activity.tryCopyMoveFilesTo(fileDirItems, isCopyOperation) {
             val destinationPath = it
             val newPaths = fileDirItems.map { "$destinationPath/${it.name}" }.toMutableList() as ArrayList<String>

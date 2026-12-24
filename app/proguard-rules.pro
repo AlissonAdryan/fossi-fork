@@ -15,17 +15,18 @@
 -keep class * extends android.app.Service
 -dontwarn android.graphics.Canvas
 -dontwarn org.fossify.**
--dontwarn org.apache.**
 
 -keepclassmembers class * implements android.os.Parcelable {
     static ** CREATOR;
 }
 
-# RenderScript
+# JNI
 -keepclasseswithmembernames class * {
 native <methods>;
 }
--keep class androidx.renderscript.** { *; }
+
+# Annotations of the pattern lock, the old support library is not included
+-dontwarn android.support.annotation.**
 
 # Reprint
 -keep class com.github.ajalt.reprint.module.** { *; }

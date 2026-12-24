@@ -5,6 +5,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- Added a duplicate finder for files with identical content
+- Added a setting for deleting recycle bin items automatically after 30 days, it works without opening the app too
+- Added the number of remaining days to the items in the recycle bin
+
+### Changed
+- Editor filters are now applied by the GPU, their look can differ slightly from the previous ones
+- Drawings made in the editor are now saved at the original image resolution
+- Reduced memory usage when editing, cropping, resizing and setting wallpapers
+- Faster deleting, moving to and restoring from the recycle bin for multiple items
+- Resizing multiple images can now be cancelled
+- Settings, folder pickers and widgets load faster
+- Faster cold start
+
+### Fixed
+- Fixed original files being replaced or reported as saved when resizing failed
+- Fixed restored files still taking up space in the recycle bin
+- Fixed "Fix Date Taken" showing an error for some file counts
+- Fixed brightness changing on a simple tap at the side of the screen
 
 ## [1.14.3] - 2026-11-18
 ### Changed

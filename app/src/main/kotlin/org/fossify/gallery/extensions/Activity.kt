@@ -3,9 +3,9 @@ package org.fossify.gallery.extensions
 import android.app.Activity
 import android.content.ContentProviderOperation
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.Bitmap.CompressFormat
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.graphics.Point
@@ -18,6 +18,8 @@ import android.provider.MediaStore.Files
 import android.provider.MediaStore.Images
 import android.provider.Settings
 import android.util.DisplayMetrics
+import android.util.Log
+import androidx.annotation.WorkerThread
 import androidx.appcompat.app.AppCompatActivity
 import androidx.exifinterface.media.ExifInterface
 import com.bumptech.glide.Glide
@@ -45,14 +47,22 @@ import org.fossify.gallery.dialogs.PickDirectoryDialog
 import org.fossify.gallery.dialogs.ResizeMultipleImagesDialog
 import org.fossify.gallery.dialogs.ResizeWithPathDialog
 import org.fossify.gallery.helpers.DIRECTORY
+import org.fossify.gallery.helpers.EditableBitmapDecoder
+import org.fossify.gallery.helpers.ExifDateParser
 import org.fossify.gallery.helpers.RECYCLE_BIN
 import org.fossify.gallery.helpers.SignatureNonceStore
 import org.fossify.gallery.helpers.TEMP_FOLDER_NAME
+import org.fossify.gallery.helpers.isOutOfMemory
 import org.fossify.gallery.models.DateTaken
 import java.io.*
-import java.text.SimpleDateFormat
 import java.util.Locale
 import androidx.core.net.toUri
+
+private const val TAG = "ActivityExtensions"
+private const val MEDIA_STORE_BATCH_SIZE = 50
+private const val RESIZED_IMAGE_QUALITY = 90
+private const val SHARED_IMAGE_QUALITY = 95
+private val ENCODABLE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp")
 
 fun Activity.sharePath(path: String) {
     sharePathIntent(path, BuildConfig.APPLICATION_ID)
@@ -114,7 +124,7 @@ fun SimpleActivity.launchSettings() {
 
 fun SimpleActivity.launchAbout() {
     val licenses = LICENSE_GLIDE or LICENSE_CROPPER or LICENSE_RTL or LICENSE_SUBSAMPLING or LICENSE_PATTERN or LICENSE_REPRINT or LICENSE_GIF_DRAWABLE or
-        LICENSE_PICASSO or LICENSE_EXOPLAYER or LICENSE_SANSELAN or LICENSE_FILTERS or LICENSE_GESTURE_VIEWS or LICENSE_APNG
+        LICENSE_EXOPLAYER or LICENSE_GESTURE_VIEWS or LICENSE_APNG
 
     val faqItems = arrayListOf(
         FAQItem(R.string.faq_3_title, R.string.faq_3_text),
@@ -344,175 +354,6 @@ fun BaseSimpleActivity.tryDeleteFileDirItem(
     }
 }
 
-fun BaseSimpleActivity.movePathsInRecycleBin(paths: ArrayList<String>, callback: ((wasSuccess: Boolean) -> Unit)?) {
-    ensureBackgroundThread {
-        var pathsCnt = paths.size
-        val dbUpdates = ArrayList<Pair<String, Long>>(paths.size)
-        val OTGPath = config.OTGPath
-
-        for (source in paths) {
-            if (OTGPath.isNotEmpty() && source.startsWith(OTGPath)) {
-                var inputStream: InputStream? = null
-                var out: OutputStream? = null
-                try {
-                    val destination = "$recycleBinPath/$source"
-                    val fileDocument = getSomeDocumentFile(source)
-                    inputStream = applicationContext.contentResolver.openInputStream(fileDocument?.uri!!)
-                    out = getFileOutputStreamSync(destination, source.getMimeType())
-
-                    var copiedSize = 0L
-                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                    var bytes = inputStream!!.read(buffer)
-                    while (bytes >= 0) {
-                        out!!.write(buffer, 0, bytes)
-                        copiedSize += bytes
-                        bytes = inputStream.read(buffer)
-                    }
-
-                    out?.flush()
-
-                    if (fileDocument.getItemSize(true) == copiedSize && getDoesFilePathExist(destination)) {
-                        dbUpdates.add(source to System.currentTimeMillis())
-                        pathsCnt--
-                    }
-                } catch (e: Exception) {
-                    showErrorToast(e)
-                    return@ensureBackgroundThread
-                } finally {
-                    inputStream?.close()
-                    out?.close()
-                }
-            } else {
-                val file = File(source)
-                val internalFile = File(recycleBinPath, source)
-                val lastModified = file.lastModified()
-                try {
-                    if (file.copyRecursively(internalFile, true)) {
-                        dbUpdates.add(source to System.currentTimeMillis())
-                        pathsCnt--
-
-                        if (config.keepLastModified && lastModified != 0L) {
-                            internalFile.setLastModified(lastModified)
-                        }
-                    }
-                } catch (e: Exception) {
-                    showErrorToast(e)
-                    return@ensureBackgroundThread
-                }
-            }
-        }
-        if (dbUpdates.isNotEmpty()) {
-            GalleryDatabase.getInstance(applicationContext).runInTransaction {
-                for ((source, deletedTs) in dbUpdates) {
-                    mediaDB.updateDeleted("$RECYCLE_BIN$source", deletedTs, source)
-                }
-            }
-        }
-        callback?.invoke(pathsCnt == 0)
-    }
-}
-
-fun BaseSimpleActivity.restoreRecycleBinPath(path: String, callback: () -> Unit) {
-    restoreRecycleBinPaths(arrayListOf(path), callback)
-}
-
-fun BaseSimpleActivity.restoreRecycleBinPaths(paths: ArrayList<String>, callback: () -> Unit) {
-    ensureBackgroundThread {
-        val newPaths = ArrayList<String>()
-        val dbUpdates = ArrayList<Pair<String, String>>(paths.size)
-        var shownRestoringToPictures = false
-        for (source in paths) {
-            var destination = source.removePrefix(recycleBinPath)
-
-            val destinationParent = destination.getParentPath()
-            if (isRestrictedWithSAFSdk30(destinationParent) && !isInDownloadDir(destinationParent)) {
-                // if the file is not writeable on SDK30+, change it to Pictures
-                val picturesDirectory = getPicturesDirectoryPath(destination)
-                destination = File(picturesDirectory, destination.getFilenameFromPath()).path
-                if (!shownRestoringToPictures) {
-                    toast(getString(R.string.restore_to_path, humanizePath(picturesDirectory)))
-                    shownRestoringToPictures = true
-                }
-            }
-
-            val lastModified = File(source).lastModified()
-
-            val isShowingSAF = handleSAFDialog(destination) {}
-            if (isShowingSAF) {
-                return@ensureBackgroundThread
-            }
-
-            val isShowingSAFSdk30 = handleSAFDialogSdk30(destination) {}
-            if (isShowingSAFSdk30) {
-                return@ensureBackgroundThread
-            }
-
-            if (getDoesFilePathExist(destination)) {
-                val newFile = getAlternativeFile(File(destination))
-                destination = newFile.path
-            }
-
-            if (copyRestoredFile(source, destination, lastModified)) {
-                dbUpdates.add(
-                    destination.removePrefix(recycleBinPath) to
-                        "$RECYCLE_BIN${source.removePrefix(recycleBinPath)}"
-                )
-            }
-            newPaths.add(destination)
-        }
-
-        if (dbUpdates.isNotEmpty()) {
-            GalleryDatabase.getInstance(applicationContext).runInTransaction {
-                for ((newPath, oldPath) in dbUpdates) {
-                    mediaDB.updateDeleted(newPath, 0, oldPath)
-                }
-            }
-        }
-
-        runOnUiThread {
-            callback()
-        }
-
-        rescanPaths(newPaths) {
-            fixDateTaken(newPaths, false)
-        }
-    }
-}
-
-private fun BaseSimpleActivity.copyRestoredFile(
-    source: String,
-    destination: String,
-    lastModified: Long
-): Boolean {
-    var inputStream: InputStream? = null
-    var out: OutputStream? = null
-    return try {
-        out = getFileOutputStreamSync(destination, source.getMimeType())
-        inputStream = getFileInputStreamSync(source)
-
-        var copiedSize = 0L
-        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-        var bytes = inputStream!!.read(buffer)
-        while (bytes >= 0) {
-            out!!.write(buffer, 0, bytes)
-            copiedSize += bytes
-            bytes = inputStream.read(buffer)
-        }
-
-        out?.flush()
-        if (config.keepLastModified && lastModified != 0L) {
-            File(destination).setLastModified(lastModified)
-        }
-        File(source).length() == copiedSize
-    } catch (e: Exception) {
-        showErrorToast(e)
-        false
-    } finally {
-        inputStream?.close()
-        out?.close()
-    }
-}
-
 fun BaseSimpleActivity.emptyTheRecycleBin(callback: (() -> Unit)? = null) {
     ensureBackgroundThread {
         try {
@@ -580,111 +421,96 @@ fun Activity.hasNavBar(): Boolean {
     return (realDisplayMetrics.widthPixels - displayMetrics.widthPixels > 0) || (realDisplayMetrics.heightPixels - displayMetrics.heightPixels > 0)
 }
 
-fun AppCompatActivity.fixDateTaken(
-    paths: ArrayList<String>,
-    showToasts: Boolean,
-    hasRescanned: Boolean = false,
-    callback: (() -> Unit)? = null
-) {
-    val BATCH_SIZE = 50
-    if (showToasts && !hasRescanned) {
+private class FixedDate(val path: String, val timestamp: Long)
+
+fun AppCompatActivity.fixDateTaken(paths: ArrayList<String>, showToasts: Boolean, callback: (() -> Unit)? = null) {
+    if (showToasts) {
         toast(R.string.fixing)
     }
 
-    val pathsToRescan = ArrayList<String>()
-    try {
-        var didUpdateFile = false
-        val operations = ArrayList<ContentProviderOperation>()
-
-        ensureBackgroundThread {
-            val dateTakens = ArrayList<DateTaken>()
-
-            for (path in paths) {
-                try {
-                    val dateTime: String = ExifInterface(path).getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
-                        ?: ExifInterface(path).getAttribute(ExifInterface.TAG_DATETIME) ?: continue
-
-                    // some formats contain a "T" in the middle, some don't
-                    // sample dates: 2015-07-26T14:55:23, 2018:09:05 15:09:05
-                    val t = if (dateTime.substring(10, 11) == "T") "\'T\'" else " "
-                    val separator = dateTime.substring(4, 5)
-                    val format = "yyyy${separator}MM${separator}dd${t}kk:mm:ss"
-                    val formatter = SimpleDateFormat(format, Locale.getDefault())
-                    val timestamp = formatter.parse(dateTime).time
-
-                    val uri = getFileUri(path)
-                    ContentProviderOperation.newUpdate(uri).apply {
-                        val selection = "${Images.Media.DATA} = ?"
-                        val selectionArgs = arrayOf(path)
-                        withSelection(selection, selectionArgs)
-                        withValue(Images.Media.DATE_TAKEN, timestamp)
-                        operations.add(build())
-                    }
-
-                    if (operations.size % BATCH_SIZE == 0) {
-                        contentResolver.applyBatch(MediaStore.AUTHORITY, operations)
-                        operations.clear()
-                    }
-
-                    mediaDB.updateFavoriteDateTaken(path, timestamp)
-                    didUpdateFile = true
-
-                    val dateTaken = DateTaken(
-                        null,
-                        path,
-                        path.getFilenameFromPath(),
-                        path.getParentPath(),
-                        timestamp,
-                        (System.currentTimeMillis() / 1000).toInt(),
-                        File(path).lastModified()
-                    )
-                    dateTakens.add(dateTaken)
-                    if (!hasRescanned && getFileDateTaken(path) == 0L) {
-                        pathsToRescan.add(path)
-                    }
-                } catch (e: Exception) {
-                    continue
-                }
+    fun finishFixing(message: Int) {
+        runOnUiThread {
+            if (showToasts) {
+                toast(message)
             }
+            callback?.invoke()
+        }
+    }
 
-            if (!didUpdateFile) {
-                if (showToasts) {
-                    toast(R.string.no_date_takens_found)
-                }
+    fun storeDates(dates: List<FixedDate>) {
+        val wasSuccess = storeFixedDates(dates)
+        finishFixing(
+            if (wasSuccess) R.string.dates_fixed_successfully else org.fossify.commons.R.string.unknown_error_occurred
+        )
+    }
 
-                runOnUiThread {
-                    callback?.invoke()
-                }
-                return@ensureBackgroundThread
-            }
+    ensureBackgroundThread {
+        val dates = readExifDates(paths)
+        if (dates.isEmpty()) {
+            finishFixing(R.string.no_date_takens_found)
+            return@ensureBackgroundThread
+        }
 
-            val resultSize = contentResolver.applyBatch(MediaStore.AUTHORITY, operations).size
-            if (resultSize == 0) {
-                didUpdateFile = false
-            }
-
-            if (hasRescanned || pathsToRescan.isEmpty()) {
-                if (dateTakens.isNotEmpty()) {
-                    dateTakensDB.insertAll(dateTakens)
-                }
-
-                runOnUiThread {
-                    if (showToasts) {
-                        toast(if (didUpdateFile) R.string.dates_fixed_successfully else org.fossify.commons.R.string.unknown_error_occurred)
-                    }
-
-                    callback?.invoke()
-                }
-            } else {
-                rescanPaths(pathsToRescan) {
-                    fixDateTaken(paths, showToasts, true, callback)
+        // MediaStore has to know the files before their dates can be updated
+        val pathsToRescan = dates.map { it.path }.filter { getFileDateTaken(it) == 0L }
+        if (pathsToRescan.isEmpty()) {
+            storeDates(dates)
+        } else {
+            rescanPaths(pathsToRescan) {
+                ensureBackgroundThread {
+                    storeDates(dates)
                 }
             }
         }
+    }
+}
+
+private fun readExifDates(paths: List<String>): List<FixedDate> {
+    val parser = ExifDateParser()
+    return paths.mapNotNull { path ->
+        try {
+            val exif = ExifInterface(path)
+            val dateTime = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+                ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
+            dateTime?.let { parser.parse(it) }?.let { FixedDate(path, it) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
+
+private fun Context.storeFixedDates(dates: List<FixedDate>): Boolean {
+    return try {
+        dates.chunked(MEDIA_STORE_BATCH_SIZE).forEach { chunk ->
+            val operations = chunk.mapTo(ArrayList(chunk.size)) {
+                ContentProviderOperation.newUpdate(getFileUri(it.path))
+                    .withSelection("${Images.Media.DATA} = ?", arrayOf(it.path))
+                    .withValue(Images.Media.DATE_TAKEN, it.timestamp)
+                    .build()
+            }
+            contentResolver.applyBatch(MediaStore.AUTHORITY, operations)
+        }
+
+        val now = (System.currentTimeMillis() / 1000).toInt()
+        val dateTakens = dates.map {
+            DateTaken(
+                id = null,
+                fullPath = it.path,
+                filename = it.path.getFilenameFromPath(),
+                parentPath = it.path.getParentPath(),
+                taken = it.timestamp,
+                lastFixed = now,
+                lastModified = File(it.path).lastModified()
+            )
+        }
+        GalleryDatabase.getInstance(applicationContext).runInTransaction {
+            dates.forEach { mediaDB.updateFavoriteDateTaken(it.path, it.timestamp) }
+            dateTakensDB.insertAll(dateTakens)
+        }
+        true
     } catch (e: Exception) {
-        if (showToasts) {
-            showErrorToast(e)
-        }
+        Log.e(TAG, "Updating the dates failed", e)
+        false
     }
 }
 
@@ -775,17 +601,10 @@ fun Activity.fileRotatedSuccessfully(path: String, lastModified: Long) {
 }
 
 fun BaseSimpleActivity.copyFile(source: String, destination: String) {
-    var inputStream: InputStream? = null
-    var out: OutputStream? = null
     try {
-        out = getFileOutputStreamSync(destination, source.getMimeType())
-        inputStream = getFileInputStreamSync(source)
-        inputStream!!.copyTo(out!!)
+        copyFileContents(source, destination)
     } catch (e: Exception) {
         showErrorToast(e)
-    } finally {
-        inputStream?.close()
-        out?.close()
     }
 }
 
@@ -845,60 +664,73 @@ fun BaseSimpleActivity.launchResizeMultipleImagesDialog(paths: List<String>, cal
 }
 
 fun BaseSimpleActivity.launchResizeImageDialog(path: String, callback: (() -> Unit)? = null) {
-    val originalSize = path.getImageResolution(this) ?: return
-    ResizeWithPathDialog(this, originalSize, path) { newSize, newPath ->
-        ensureBackgroundThread {
-            val file = File(newPath)
-            val pathLastModifiedMap = mapOf(file.absolutePath to file.lastModified())
-            try {
-                resizeImage(path, newPath, newSize) { success ->
-                    if (success) {
-                        toast(org.fossify.commons.R.string.file_saved)
-
-                        val paths = arrayListOf(file.absolutePath)
-                        rescanPathsAndUpdateLastModified(paths, pathLastModifiedMap) {
-                            runOnUiThread {
-                                callback?.invoke()
-                            }
-                        }
-                    } else {
-                        toast(R.string.image_editing_failed)
-                    }
-                }
-            } catch (e: OutOfMemoryError) {
-                toast(org.fossify.commons.R.string.out_of_memory_error)
-            } catch (e: Exception) {
-                showErrorToast(e)
+    ensureBackgroundThread {
+        val originalSize = path.getImageResolution(this) ?: return@ensureBackgroundThread
+        runOnUiThread {
+            if (!isDestroyed) {
+                showResizeImageDialog(path, originalSize, callback)
             }
         }
     }
 }
 
-fun BaseSimpleActivity.resizeImage(oldPath: String, newPath: String, size: Point, callback: (success: Boolean) -> Unit) {
-    var oldExif: ExifInterface?
-    val inputStream = contentResolver.openInputStream(Uri.fromFile(File(oldPath)))
-    oldExif = ExifInterface(inputStream!!)
-
-    val newBitmap = Glide.with(applicationContext).asBitmap().load(oldPath).submit(size.x, size.y).get()
-
-    val newFile = File(newPath)
-    val newFileDirItem = FileDirItem(newPath, newPath.getFilenameFromPath())
-    getFileOutputStream(newFileDirItem, true) { out ->
-        if (out != null) {
-            out.use {
+private fun BaseSimpleActivity.showResizeImageDialog(path: String, originalSize: Point, callback: (() -> Unit)?) {
+    ResizeWithPathDialog(this, originalSize, path) { newSize, newPath ->
+        ensureWriteAccess(newPath.getParentPath()) {
+            ensureBackgroundThread {
+                val file = File(newPath)
+                val pathLastModifiedMap = mapOf(file.absolutePath to file.lastModified())
                 try {
-                    newBitmap.compress(newFile.absolutePath.getCompressionFormat(), 90, out)
-
-                    val newExif = ExifInterface(newFile.absolutePath)
-                    oldExif.copyNonDimensionAttributesTo(newExif)
-                } catch (ignored: Exception) {
+                    resizeImage(path, newPath, newSize)
+                    toast(org.fossify.commons.R.string.file_saved)
+                    rescanPathsAndUpdateLastModified(arrayListOf(file.absolutePath), pathLastModifiedMap) {
+                        runOnUiThread {
+                            callback?.invoke()
+                        }
+                    }
+                } catch (e: OutOfMemoryError) {
+                    toast(org.fossify.commons.R.string.out_of_memory_error)
+                } catch (e: Exception) {
+                    showResizeError(e)
                 }
-
-                callback(true)
             }
-        } else {
-            callback(false)
         }
+    }
+}
+
+fun Context.showResizeError(error: Exception) {
+    if (error.isOutOfMemory()) {
+        toast(org.fossify.commons.R.string.out_of_memory_error)
+    } else {
+        showErrorToast(error)
+    }
+}
+
+/**
+ * The resized image gets finished in a temporary file before touching [newPath], which can be the original too.
+ */
+@WorkerThread
+@Throws(IOException::class)
+fun BaseSimpleActivity.resizeImage(oldPath: String, newPath: String, size: Point) {
+    val tempFile = File.createTempFile("resized", null, cacheDir)
+    try {
+        val bitmap = EditableBitmapDecoder.decodeScaled(applicationContext, oldPath, size)
+        try {
+            bitmap.compressInto(FileOutputStream(tempFile), newPath.getCompressionFormat(), RESIZED_IMAGE_QUALITY)
+        } finally {
+            bitmap.recycle()
+        }
+
+        try {
+            readExif(Uri.fromFile(File(oldPath)))?.copyNonDimensionAttributesTo(ExifInterface(tempFile))
+        } catch (e: IOException) {
+            // not every format can store metadata
+            Log.w(TAG, "Copying the metadata failed", e)
+        }
+
+        copyFileContents(tempFile.absolutePath, newPath, ::openImageForWriting)
+    } finally {
+        tempFile.delete()
     }
 }
 
@@ -988,40 +820,44 @@ fun Activity.openRecycleBin() {
     }
 }
 
-fun BaseSimpleActivity.writeBitmapToCache(
-    source: Uri,
-    bitmap: Bitmap,
-    callback: (path: String?) -> Unit
-) {
-    val bytes = ByteArrayOutputStream()
-    bitmap.compress(CompressFormat.PNG, 0, bytes)
-
-    val folder = File(cacheDir, TEMP_FOLDER_NAME)
-    if (!folder.exists()) {
-        if (!folder.mkdir()) {
-            callback(null)
-            return
+private fun BaseSimpleActivity.openImageForWriting(path: String): OutputStream? {
+    val mediaStoreStream = if (isRestrictedWithSAFSdk30(path)) {
+        try {
+            val uri = getFileUrisFromFileDirItems(listOf(FileDirItem(path, path.getFilenameFromPath()))).first()
+            contentResolver.openOutputStream(uri, "wt")
+        } catch (_: Exception) {
+            // the file is new or it cannot be changed through MediaStore
+            null
         }
+    } else {
+        null
     }
+    return mediaStoreStream ?: getFileOutputStreamSync(path, path.getMimeType())
+}
 
-    val filename = applicationContext.getFilenameFromContentUri(source)
-        ?: "tmp-${System.currentTimeMillis()}.jpg"
-    val newPath = "$folder/$filename"
-    val fileDirItem = FileDirItem(newPath, filename)
-    getFileOutputStream(fileDirItem, true) {
-        if (it != null) {
-            try {
-                it.write(bytes.toByteArray())
-                callback(newPath)
-            } catch (_: Exception) {
-                callback(null)
-            } finally {
-                it.close()
-            }
-        } else {
-            callback(null)
+/** Can be called from any thread, [callback] is called on a background one. */
+fun BaseSimpleActivity.writeBitmapToCache(source: Uri, bitmap: Bitmap, callback: (path: String?) -> Unit) {
+    ensureBackgroundThread {
+        val path = try {
+            val folder = File(cacheDir, TEMP_FOLDER_NAME)
+            folder.mkdirs()
+            val filename = applicationContext.getFilenameFromContentUri(source)?.getFilenameFromPath()
+                ?: "tmp-${System.currentTimeMillis()}.jpg"
+            val file = File(folder, getShareableFilename(filename))
+            bitmap.compressInto(FileOutputStream(file), file.path.getCompressionFormat(), SHARED_IMAGE_QUALITY)
+            file.path
+        } catch (e: IOException) {
+            Log.e(TAG, "Storing the image for sharing failed", e)
+            null
         }
+        callback(path)
     }
+}
+
+/** The image cannot be encoded into every format that can be edited, make sure the extension belongs to the content. */
+fun getShareableFilename(filename: String): String {
+    val extension = filename.substringAfterLast('.', "").lowercase(Locale.ROOT)
+    return if (extension in ENCODABLE_EXTENSIONS) filename else "$filename.jpg"
 }
 
 fun BaseSimpleActivity.ensureWritablePath(

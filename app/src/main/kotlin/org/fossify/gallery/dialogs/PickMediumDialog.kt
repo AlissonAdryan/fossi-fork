@@ -27,6 +27,8 @@ class PickMediumDialog(val activity: BaseSimpleActivity, val path: String, val c
     private val config = activity.config
     private val viewType = config.getFolderViewType(if (config.showAll) SHOW_ALL else path)
     private var isGridViewType = viewType == VIEW_TYPE_GRID
+    private var mediaTask: GetMediaAsynctask? = null
+    private var isDismissed = false
 
     init {
         (binding.mediaGrid.layoutManager as MyGridLayoutManager).apply {
@@ -43,11 +45,15 @@ class PickMediumDialog(val activity: BaseSimpleActivity, val path: String, val c
             .apply {
                 activity.setupDialogStuff(binding.root, this, org.fossify.commons.R.string.select_photo) { alertDialog ->
                     dialog = alertDialog
+                    alertDialog.setOnDismissListener {
+                        isDismissed = true
+                        mediaTask?.stopFetching()
+                    }
                 }
             }
 
         activity.getCachedMedia(path) {
-            val media = it.filter { it is Medium } as ArrayList
+            val media = it.filterTo(ArrayList<ThumbnailItem>()) { item -> item is Medium }
             if (media.isNotEmpty()) {
                 activity.runOnUiThread {
                     gotMedia(media)
@@ -55,9 +61,9 @@ class PickMediumDialog(val activity: BaseSimpleActivity, val path: String, val c
             }
         }
 
-        GetMediaAsynctask(activity, path, false, false, false) {
+        mediaTask = GetMediaAsynctask(activity, path, false, false, false) {
             gotMedia(it)
-        }.execute()
+        }.apply { execute() }
     }
 
     private fun showOtherFolder() {
@@ -68,11 +74,12 @@ class PickMediumDialog(val activity: BaseSimpleActivity, val path: String, val c
     }
 
     private fun gotMedia(media: ArrayList<ThumbnailItem>) {
-        if (media.hashCode() == shownMedia.hashCode())
+        if (isDismissed || media.hashCode() == shownMedia.hashCode()) {
             return
+        }
 
         shownMedia = media
-        val adapter = MediaAdapter(activity, shownMedia.clone() as ArrayList<ThumbnailItem>, null, true, false, path, binding.mediaGrid) {
+        val adapter = MediaAdapter(activity, ArrayList(shownMedia), null, true, false, path, binding.mediaGrid) {
             if (it is Medium) {
                 callback(it.path)
                 dialog?.dismiss()

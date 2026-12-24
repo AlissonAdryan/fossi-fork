@@ -11,6 +11,7 @@ class DeleteWithRememberDialog(
     private val activity: Activity,
     private val message: String,
     private val showSkipRecycleBinOption: Boolean,
+    private val showRememberOption: Boolean = true,
     private val callback: (remember: Boolean, skipRecycleBin: Boolean) -> Unit
 ) {
 
@@ -20,6 +21,7 @@ class DeleteWithRememberDialog(
     init {
         binding.deleteRememberTitle.text = message
         binding.skipTheRecycleBinCheckbox.beGoneIf(!showSkipRecycleBinOption)
+        binding.deleteRememberCheckbox.beGoneIf(!showRememberOption)
         activity.getAlertDialogBuilder()
             .setPositiveButton(org.fossify.commons.R.string.yes) { dialog, which -> dialogConfirmed() }
             .setNegativeButton(org.fossify.commons.R.string.no, null)

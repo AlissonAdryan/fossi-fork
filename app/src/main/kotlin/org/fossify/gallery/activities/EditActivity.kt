@@ -4,14 +4,14 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Point
+import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
 import android.provider.MediaStore
 import androidx.constraintlayout.widget.ConstraintLayout
-import androidx.core.graphics.scale
 import androidx.core.net.toUri
 import androidx.exifinterface.media.ExifInterface
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.bumptech.glide.Glide
 import com.bumptech.glide.load.DataSource
@@ -20,10 +20,13 @@ import com.bumptech.glide.load.engine.DiskCacheStrategy
 import com.bumptech.glide.load.engine.GlideException
 import com.bumptech.glide.request.RequestListener
 import com.bumptech.glide.request.RequestOptions
+import com.bumptech.glide.request.target.CustomTarget
 import com.bumptech.glide.request.target.Target
+import com.bumptech.glide.request.transition.Transition
 import com.canhub.cropper.CropImageView
-import com.zomato.photofilters.FilterPack
-import com.zomato.photofilters.imageprocessors.Filter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.fossify.commons.dialogs.ColorPickerDialog
 import org.fossify.commons.extensions.applyColorFilter
 import org.fossify.commons.extensions.setFillWithStroke
@@ -60,6 +63,7 @@ import org.fossify.gallery.databinding.ActivityEditBinding
 import org.fossify.gallery.dialogs.OtherAspectRatioDialog
 import org.fossify.gallery.dialogs.ResizeDialog
 import org.fossify.gallery.dialogs.SaveAsDialog
+import org.fossify.gallery.extensions.compressInto
 import org.fossify.gallery.extensions.config
 import org.fossify.gallery.extensions.ensureWritablePath
 import org.fossify.gallery.extensions.fixDateTaken
@@ -77,9 +81,17 @@ import org.fossify.gallery.helpers.ASPECT_RATIO_ONE_ONE
 import org.fossify.gallery.helpers.ASPECT_RATIO_OTHER
 import org.fossify.gallery.helpers.ASPECT_RATIO_SIXTEEN_NINE
 import org.fossify.gallery.helpers.ColorModeHelper
-import org.fossify.gallery.helpers.FilterThumbnailsManager
+import org.fossify.gallery.helpers.EditableBitmapDecoder
+import org.fossify.gallery.helpers.GalleryDispatchers
+import org.fossify.gallery.helpers.GpuColorMatrixFilterPack
+import org.fossify.gallery.helpers.GpuFilter
+import org.fossify.gallery.helpers.ImageSize
+import org.fossify.gallery.helpers.LazyViewStub
 import org.fossify.gallery.helpers.getPermissionToRequest
+import org.fossify.gallery.helpers.isOutOfMemory
 import org.fossify.gallery.models.FilterItem
+import org.fossify.gallery.views.EditorDrawCanvas
+import org.fossify.gallery.views.FilteredBitmapDrawable
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
@@ -87,10 +99,6 @@ import kotlin.math.max
 
 class EditActivity : BaseCropActivity() {
     companion object {
-        init {
-            System.loadLibrary("NativeImageProcessor")
-        }
-
         private const val ASPECT_X = "aspectX"
         private const val ASPECT_Y = "aspectY"
         private const val CROP = "crop"
@@ -103,12 +111,13 @@ class EditActivity : BaseCropActivity() {
 
         private const val CROP_ROTATE_NONE = 0
         private const val CROP_ROTATE_ASPECT_RATIO = 1
+
+        private const val SAVED_IMAGE_QUALITY = 90
+        private const val CROP_RESULT_QUALITY = 100
     }
 
     private lateinit var saveUri: Uri
     private var uri: Uri? = null
-    private var resizeWidth = 0
-    private var resizeHeight = 0
     private var drawColor = 0
     private var lastOtherAspectRatio: Pair<Float, Float>? = null
     private var currPrimaryAction = PRIMARY_ACTION_NONE
@@ -118,10 +127,18 @@ class EditActivity : BaseCropActivity() {
     private var isEditingWithThirdParty = false
     private var isSharingBitmap = false
     private var wasDrawCanvasPositioned = false
-    private var oldExif: ExifInterface? = null
+    private var wasImageLoaded = false
     private var filterInitialBitmap: Bitmap? = null
     private var originalUri: Uri? = null
     private val binding by viewBinding(ActivityEditBinding::inflate)
+
+    // most edits never draw anything, do not create the canvas for them
+    private val drawCanvas by lazy {
+        LazyViewStub<EditorDrawCanvas>(binding.editorDrawCanvasStub) {
+            it.updateColor(drawColor)
+            it.updateBrushSize(config.lastEditorBrushSize)
+        }
+    }
 
     private var overwriteRequested = false
 
@@ -257,7 +274,7 @@ class EditActivity : BaseCropActivity() {
     private fun loadDefaultImageView() {
         binding.defaultImageView.beVisible()
         binding.cropImageView.beGone()
-        binding.editorDrawCanvas.beGone()
+        drawCanvas.viewOrNull?.beGone()
 
         val options = RequestOptions()
             .skipMemoryCache(true)
@@ -272,8 +289,11 @@ class EditActivity : BaseCropActivity() {
                     ColorModeHelper.resetColorMode(this@EditActivity)
                     if (uri != originalUri) {
                         uri = originalUri
-                        Handler().post {
-                            loadDefaultImageView()
+                        // Glide does not allow starting a new load from its callbacks
+                        binding.root.post {
+                            if (!isDestroyed) {
+                                loadDefaultImageView()
+                            }
                         }
                     }
                     return false
@@ -287,18 +307,19 @@ class EditActivity : BaseCropActivity() {
                     isFirstResource: Boolean
                 ): Boolean {
                     ColorModeHelper.setColorModeForImage(this@EditActivity, bitmap, config.ultraHdrRendering)
-                    val currentFilter = getFiltersAdapter()?.getCurrentFilter()
-                    if (filterInitialBitmap == null) {
+                    val currentFilter = getFiltersAdapter()?.getCurrentFilter()?.filter
+                    if (!wasImageLoaded) {
+                        wasImageLoaded = true
                         loadCropImageView()
                         bottomCropRotateClicked()
                     }
 
-                    if (filterInitialBitmap != null && currentFilter != null && currentFilter.filter.name != getString(org.fossify.commons.R.string.none)) {
+                    // the previous bitmap might have been already recycled, always use the one that got just loaded
+                    filterInitialBitmap = bitmap
+                    if (currentFilter != null && !currentFilter.isIdentity) {
                         binding.defaultImageView.onGlobalLayout {
                             applyFilter(currentFilter)
                         }
-                    } else {
-                        filterInitialBitmap = bitmap
                     }
 
                     if (isCropIntent) {
@@ -313,7 +334,7 @@ class EditActivity : BaseCropActivity() {
 
     private fun loadCropImageView() {
         binding.defaultImageView.beGone()
-        binding.editorDrawCanvas.beGone()
+        drawCanvas.viewOrNull?.beGone()
         binding.cropImageView.apply {
             beVisible()
             setImageUriAsync(uri)
@@ -330,68 +351,115 @@ class EditActivity : BaseCropActivity() {
     private fun loadDrawCanvas() {
         binding.defaultImageView.beGone()
         binding.cropImageView.beGone()
-        binding.editorDrawCanvas.beVisible()
+        val canvas = drawCanvas.view
+        canvas.beVisible()
 
         if (!wasDrawCanvasPositioned) {
             wasDrawCanvasPositioned = true
-            binding.editorDrawCanvas.onGlobalLayout {
-                ensureBackgroundThread {
-                    fillCanvasBackground()
-                }
+            canvas.onGlobalLayout {
+                fillCanvasBackground(canvas)
             }
         }
     }
 
-    private fun fillCanvasBackground() {
-        val size = Point()
-        windowManager.defaultDisplay.getSize(size)
+    private fun fillCanvasBackground(canvas: EditorDrawCanvas) {
+        if (isDestroyed) {
+            return
+        }
+
         val options = RequestOptions()
             .format(DecodeFormat.PREFER_ARGB_8888)
+            .disallowHardwareConfig()
             .skipMemoryCache(true)
             .diskCacheStrategy(DiskCacheStrategy.NONE)
             .fitCenter()
 
-        try {
-            val builder = Glide.with(applicationContext)
-                .asBitmap()
-                .load(uri)
-                .apply(options)
-                .into(binding.editorDrawCanvas.width, binding.editorDrawCanvas.height)
+        // the application context keeps the bitmap valid as long as the canvas needs it
+        Glide.with(applicationContext)
+            .asBitmap()
+            .load(uri)
+            .apply(options)
+            .into(object : CustomTarget<Bitmap>(canvas.width, canvas.height) {
+                override fun onResourceReady(resource: Bitmap, transition: Transition<in Bitmap>?) {
+                    if (isDestroyed) {
+                        return
+                    }
 
-            val bitmap = builder.get()
-            runOnUiThread {
-                binding.editorDrawCanvas.apply {
-                    updateBackgroundBitmap(bitmap)
-                    layoutParams.width = bitmap.width
-                    layoutParams.height = bitmap.height
-                    y = (height - bitmap.height) / 2f
-                    requestLayout()
+                    canvas.apply {
+                        updateBackgroundBitmap(resource)
+                        layoutParams.width = resource.width
+                        layoutParams.height = resource.height
+                        y = (height - resource.height) / 2f
+                        requestLayout()
+                    }
                 }
-            }
-        } catch (e: Exception) {
-            showErrorToast(e)
-        }
-    }
 
-    private fun setOldExif() {
-        oldExif = readExif(uri!!)
+                override fun onLoadFailed(errorDrawable: Drawable?) {
+                    toast(org.fossify.commons.R.string.unknown_error_occurred)
+                }
+
+                override fun onLoadCleared(placeholder: Drawable?) = Unit
+            })
     }
 
     private fun startSaveFlow(overwrite: Boolean) {
         overwriteRequested = overwrite
-        setOldExif()
+        isSharingBitmap = false
         when {
             binding.cropImageView.isVisible() -> cropImage()
-            binding.editorDrawCanvas.isVisible() -> saveDrawnImage()
+            isDrawing() -> withDrawnImage { saveBitmap(overwriteRequested, it) }
             else -> saveFilteredImage(overwrite)
         }
     }
 
-    private fun saveDrawnImage() {
-        saveBitmap(
-            overwrite = overwriteRequested,
-            bitmap = binding.editorDrawCanvas.getBitmap()
+    private fun isDrawing() = drawCanvas.viewOrNull?.isVisible() == true
+
+    /** Renders the strokes over the original, so drawing does not reduce the image to the resolution of the screen. */
+    private fun withDrawnImage(callback: (Bitmap) -> Unit) {
+        val canvas = drawCanvas.viewOrNull ?: return
+        val drawing = canvas.getDrawing()
+        val source = uri
+        if (drawing == null || source == null) {
+            callback(canvas.getBitmap())
+            return
+        }
+
+        processImage(
+            process = {
+                EditableBitmapDecoder.decodeOriginal(applicationContext, source).also { drawing.renderInto(it) }
+            },
+            fallback = { canvas.getBitmap() },
+            callback = callback
         )
+    }
+
+    /**
+     * Runs [process] outside of the UI thread. If it fails, for example because the image does not fit into the memory,
+     * the result of [fallback] is used. Without a fallback the user only gets notified.
+     */
+    @Suppress("TooGenericExceptionCaught")
+    private fun processImage(process: () -> Bitmap, fallback: (Throwable) -> Bitmap?, callback: (Bitmap) -> Unit) {
+        lifecycleScope.launch {
+            val bitmap = try {
+                withContext(GalleryDispatchers.cpuCompute) { process() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                fallback(e)
+            }
+
+            if (bitmap != null) {
+                callback(bitmap)
+            }
+        }
+    }
+
+    private fun showImageError(error: Throwable) {
+        if (error.isOutOfMemory()) {
+            toast(org.fossify.commons.R.string.out_of_memory_error)
+        } else {
+            showErrorToast(error.message ?: error.toString())
+        }
     }
 
     override fun onImageCropped(bitmap: Bitmap?, error: Exception?) {
@@ -400,8 +468,6 @@ class EditActivity : BaseCropActivity() {
             toast("${getString(R.string.image_editing_failed)}: ${error?.message}")
             return
         }
-
-        setOldExif()
 
         if (isSharingBitmap) {
             isSharingBitmap = false
@@ -423,26 +489,21 @@ class EditActivity : BaseCropActivity() {
         saveBitmap(overwriteRequested, bitmap, showSavingToast = true)
     }
 
-    private fun getOriginalBitmap(): Bitmap {
-        return Glide.with(applicationContext)
-            .asBitmap()
-            .load(uri)
-            .submit(Target.SIZE_ORIGINAL, Target.SIZE_ORIGINAL)
-            .get()
-    }
-
     private fun withFilteredImage(callback: (Bitmap) -> Unit) {
-        val currentFilter = getFiltersAdapter()?.getCurrentFilter()?.filter ?: return
+        val source = uri ?: return
+        val filter = getFiltersAdapter()?.getCurrentFilter()?.filter
         freeMemory()
-        ensureBackgroundThread {
-            try {
-                val original = getOriginalBitmap()
-                currentFilter.processFilter(original)
-                callback(original)
-            } catch (_: OutOfMemoryError) {
-                toast(org.fossify.commons.R.string.out_of_memory_error)
-            }
-        }
+        processImage(
+            process = {
+                EditableBitmapDecoder.decodeOriginal(applicationContext, source).also { filter?.applyTo(it) }
+            },
+            fallback = {
+                showImageError(it)
+                loadDefaultImageView()
+                null
+            },
+            callback = callback
+        )
     }
 
     private fun saveFilteredImage(overwrite: Boolean) {
@@ -460,28 +521,18 @@ class EditActivity : BaseCropActivity() {
     }
 
     private fun shareImage() {
-        ensureBackgroundThread {
-            when {
-                binding.defaultImageView.isVisible() -> {
-                    val currentFilter = getFiltersAdapter()?.getCurrentFilter()
-                    if (currentFilter == null) {
-                        toast(org.fossify.commons.R.string.unknown_error_occurred)
-                        return@ensureBackgroundThread
-                    }
+        when {
+            binding.cropImageView.isVisible() -> {
+                isSharingBitmap = true
+                cropImage()
+            }
 
-                    val originalBitmap = getOriginalBitmap()
-                    currentFilter.filter.processFilter(originalBitmap)
-                    shareBitmap(originalBitmap)
-                }
+            isDrawing() -> withDrawnImage(::shareBitmap)
 
-                binding.cropImageView.isVisible() -> {
-                    isSharingBitmap = true
-                    runOnUiThread {
-                        cropImage()
-                    }
-                }
-
-                binding.editorDrawCanvas.isVisible() -> shareBitmap(binding.editorDrawCanvas.getBitmap())
+            else -> withFilteredImage {
+                // the preview was released to have more memory for processing
+                loadDefaultImageView()
+                shareBitmap(it)
             }
         }
     }
@@ -645,12 +696,12 @@ class EditActivity : BaseCropActivity() {
         }
 
         binding.bottomEditorDrawActions.bottomDrawUndo.setOnClickListener {
-            binding.editorDrawCanvas.undo()
+            drawCanvas.viewOrNull?.undo()
         }
     }
 
     private fun updateBrushSize(percent: Int) {
-        binding.editorDrawCanvas.updateBrushSize(percent)
+        drawCanvas.viewOrNull?.updateBrushSize(percent)
         val scale = max(0.03f, percent / 100f)
         binding.bottomEditorDrawActions.bottomDrawColor.scaleX = scale
         binding.bottomEditorDrawActions.bottomDrawColor.scaleY = scale
@@ -661,7 +712,7 @@ class EditActivity : BaseCropActivity() {
             loadCropImageView()
         } else if (binding.defaultImageView.isGone() && currPrimaryAction == PRIMARY_ACTION_FILTER) {
             loadDefaultImageView()
-        } else if (binding.editorDrawCanvas.isGone() && currPrimaryAction == PRIMARY_ACTION_DRAW) {
+        } else if (!isDrawing() && currPrimaryAction == PRIMARY_ACTION_DRAW) {
             loadDrawCanvas()
         }
 
@@ -686,62 +737,7 @@ class EditActivity : BaseCropActivity() {
         binding.bottomEditorDrawActions.root.beVisibleIf(currPrimaryAction == PRIMARY_ACTION_DRAW)
 
         if (currPrimaryAction == PRIMARY_ACTION_FILTER && binding.bottomEditorFilterActions.bottomActionsFilterList.adapter == null) {
-            ensureBackgroundThread {
-                val thumbnailSize = resources.getDimension(R.dimen.bottom_filters_thumbnail_size).toInt()
-
-                val bitmap = try {
-                    Glide.with(this)
-                        .asBitmap()
-                        .load(uri).listener(object : RequestListener<Bitmap> {
-                            override fun onLoadFailed(e: GlideException?, model: Any?, target: Target<Bitmap>, isFirstResource: Boolean): Boolean {
-                                showErrorToast(e.toString())
-                                return false
-                            }
-
-                            override fun onResourceReady(
-                                resource: Bitmap,
-                                model: Any,
-                                target: Target<Bitmap>,
-                                dataSource: DataSource,
-                                isFirstResource: Boolean
-                            ) = false
-                        })
-                        .submit(thumbnailSize, thumbnailSize)
-                        .get()
-                } catch (e: GlideException) {
-                    showErrorToast(e)
-                    finish()
-                    return@ensureBackgroundThread
-                }
-
-                runOnUiThread {
-                    val filterThumbnailsManager = FilterThumbnailsManager()
-                    filterThumbnailsManager.clearThumbs()
-
-                    val noFilter = Filter(getString(org.fossify.commons.R.string.none))
-                    filterThumbnailsManager.addThumb(FilterItem(bitmap, noFilter))
-
-                    FilterPack.getFilterPack(this).forEach {
-                        val filterItem = FilterItem(bitmap, it)
-                        filterThumbnailsManager.addThumb(filterItem)
-                    }
-
-                    val filterItems = filterThumbnailsManager.processThumbs()
-                    val adapter = FiltersAdapter(applicationContext, filterItems) {
-                        val layoutManager = binding.bottomEditorFilterActions.bottomActionsFilterList.layoutManager as LinearLayoutManager
-                        applyFilter(filterItems[it])
-
-                        if (it == layoutManager.findLastCompletelyVisibleItemPosition() || it == layoutManager.findLastVisibleItemPosition()) {
-                            binding.bottomEditorFilterActions.bottomActionsFilterList.smoothScrollBy(thumbnailSize, 0)
-                        } else if (it == layoutManager.findFirstCompletelyVisibleItemPosition() || it == layoutManager.findFirstVisibleItemPosition()) {
-                            binding.bottomEditorFilterActions.bottomActionsFilterList.smoothScrollBy(-thumbnailSize, 0)
-                        }
-                    }
-
-                    binding.bottomEditorFilterActions.bottomActionsFilterList.adapter = adapter
-                    adapter.notifyDataSetChanged()
-                }
-            }
+            loadFilterThumbnails()
         }
 
         if (currPrimaryAction != PRIMARY_ACTION_CROP_ROTATE) {
@@ -751,9 +747,53 @@ class EditActivity : BaseCropActivity() {
         updateCropRotateActionButtons()
     }
 
-    private fun applyFilter(filterItem: FilterItem) {
-        val newBitmap = Bitmap.createBitmap(filterInitialBitmap!!)
-        binding.defaultImageView.setImageBitmap(filterItem.filter.processFilter(newBitmap))
+    private fun loadFilterThumbnails() {
+        val thumbnailSize = resources.getDimension(R.dimen.bottom_filters_thumbnail_size).toInt()
+        Glide.with(this)
+            .asBitmap()
+            .load(uri)
+            .into(object : CustomTarget<Bitmap>(thumbnailSize, thumbnailSize) {
+                override fun onResourceReady(resource: Bitmap, transition: Transition<in Bitmap>?) {
+                    setupFiltersAdapter(resource, thumbnailSize)
+                }
+
+                override fun onLoadFailed(errorDrawable: Drawable?) {
+                    toast(org.fossify.commons.R.string.unknown_error_occurred)
+                }
+
+                // Glide is going to reuse the bitmap
+                override fun onLoadCleared(placeholder: Drawable?) {
+                    binding.bottomEditorFilterActions.bottomActionsFilterList.adapter = null
+                }
+            })
+    }
+
+    private fun setupFiltersAdapter(thumbnail: Bitmap, thumbnailSize: Int) {
+        // every item draws the same bitmap, only the color filter of their paints differ
+        val filterItems = GpuColorMatrixFilterPack.getFilters(this).map { filter ->
+            FilterItem(filter, FilteredBitmapDrawable(thumbnail, filter))
+        }
+
+        val filterList = binding.bottomEditorFilterActions.bottomActionsFilterList
+        filterList.adapter = FiltersAdapter(this, filterItems) { position ->
+            applyFilter(filterItems[position].filter)
+
+            val layoutManager = filterList.layoutManager as LinearLayoutManager
+            val isLast = position == layoutManager.findLastCompletelyVisibleItemPosition() ||
+                position == layoutManager.findLastVisibleItemPosition()
+            val isFirst = position == layoutManager.findFirstCompletelyVisibleItemPosition() ||
+                position == layoutManager.findFirstVisibleItemPosition()
+            if (isLast) {
+                filterList.smoothScrollBy(thumbnailSize, 0)
+            } else if (isFirst) {
+                filterList.smoothScrollBy(-thumbnailSize, 0)
+            }
+        }
+    }
+
+    private fun applyFilter(filter: GpuFilter) {
+        val bitmap = filterInitialBitmap ?: return
+        binding.defaultImageView.setImageDrawable(FilteredBitmapDrawable(bitmap, filter))
     }
 
     private fun updateAspectRatio(aspectRatio: Int) {
@@ -817,20 +857,20 @@ class EditActivity : BaseCropActivity() {
         binding.bottomEditorDrawActions.bottomDrawColor
             .setFillWithStroke(color, getProperBackgroundColor())
         config.lastEditorDrawColor = color
-        binding.editorDrawCanvas.updateColor(color)
+        drawCanvas.viewOrNull?.updateColor(color)
     }
 
     private fun resizeImage() {
-        val point = getAreaSize()
-        if (point == null) {
+        val area = getCropAreaSize()
+        if (area == null) {
             toast(org.fossify.commons.R.string.unknown_error_occurred)
             return
         }
 
-        ResizeDialog(this, point) {
-            resizeWidth = it.x
-            resizeHeight = it.y
-            cropImage()
+        ResizeDialog(this, Point(area.width, area.height)) { newSize ->
+            overwriteRequested = false
+            isSharingBitmap = false
+            cropImage { ImageSize(newSize.x, newSize.y) }
         }
     }
 
@@ -840,16 +880,6 @@ class EditActivity : BaseCropActivity() {
             extras.getInt(ASPECT_X) == extras.getInt(ASPECT_Y)
         } else {
             false
-        }
-    }
-
-    private fun getAreaSize(): Point? {
-        val rect = binding.cropImageView.cropRect ?: return null
-        val rotation = binding.cropImageView.rotatedDegrees
-        return if (rotation == 0 || rotation == 180) {
-            Point(rect.width(), rect.height())
-        } else {
-            Point(rect.height(), rect.width())
         }
     }
 
@@ -873,7 +903,7 @@ class EditActivity : BaseCropActivity() {
             resolveUriScheme(
                 uri = saveUri,
                 onPath = { path ->
-                    ensureWritablePath(targetPath = path, confirmOverwrite = false) {
+                    ensureWritablePath(targetPath = path, confirmOverwrite = false, onCancel = ::restorePreview) {
                         saveBitmapToPath(bitmap, it, showSavingToast)
                     }
                 },
@@ -898,52 +928,57 @@ class EditActivity : BaseCropActivity() {
     }
 
     private fun freeMemory() {
-        // clean up everything to free as much memory as possible
-        binding.defaultImageView.setImageResource(0)
+        // the previews get reloaded if they are needed again
+        Glide.with(this).clear(binding.defaultImageView)
+        filterInitialBitmap = null
         binding.cropImageView.setImageBitmap(null)
-        binding.bottomEditorFilterActions.bottomActionsFilterList.adapter = null
-        binding.bottomEditorFilterActions.bottomActionsFilterList.beGone()
     }
 
-    private fun saveBitmapToPath(bitmap: Bitmap, path: String, showSavingToast: Boolean) {
-        try {
-            ensureBackgroundThread {
-                val file = File(path)
-                val fileDirItem = FileDirItem(path, path.getFilenameFromPath())
-                try {
-                    val out = FileOutputStream(file)
-                    saveBitmapToFile(file, bitmap, out, showSavingToast)
-                } catch (e: Exception) {
-                    getFileOutputStream(fileDirItem, true) {
-                        if (it != null) {
-                            saveBitmapToFile(file, bitmap, it, showSavingToast)
-                        } else {
-                            toast(R.string.image_editing_failed)
-                        }
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            showErrorToast(e)
-        } catch (e: OutOfMemoryError) {
-            toast(org.fossify.commons.R.string.out_of_memory_error)
+    private fun restorePreview() {
+        if (binding.defaultImageView.isVisible()) {
+            loadDefaultImageView()
         }
     }
 
-    private fun saveBitmapToFile(file: File, bitmap: Bitmap, out: OutputStream, showSavingToast: Boolean) {
+    private fun saveBitmapToPath(bitmap: Bitmap, path: String, showSavingToast: Boolean) {
+        ensureBackgroundThread {
+            // has to be read before the original gets overwritten
+            val oldExif = uri?.let { readExif(it) }
+            val file = File(path)
+            try {
+                saveBitmapToFile(file, bitmap, FileOutputStream(file), oldExif, showSavingToast)
+            } catch (_: Exception) {
+                val fileDirItem = FileDirItem(path, path.getFilenameFromPath())
+                getFileOutputStream(fileDirItem, true) {
+                    if (it == null) {
+                        toast(R.string.image_editing_failed)
+                        return@getFileOutputStream
+                    }
+
+                    try {
+                        saveBitmapToFile(file, bitmap, it, oldExif, showSavingToast)
+                    } catch (e: Exception) {
+                        showErrorToast(e)
+                    }
+                }
+            } catch (_: OutOfMemoryError) {
+                toast(org.fossify.commons.R.string.out_of_memory_error)
+            }
+        }
+    }
+
+    private fun saveBitmapToFile(
+        file: File,
+        bitmap: Bitmap,
+        out: OutputStream,
+        oldExif: ExifInterface?,
+        showSavingToast: Boolean
+    ) {
         if (showSavingToast) {
             toast(org.fossify.commons.R.string.saving)
         }
 
-        out.use {
-            if (resizeWidth > 0 && resizeHeight > 0) {
-                val resized = bitmap.scale(resizeWidth, resizeHeight, false)
-                resized.compress(file.absolutePath.getCompressionFormat(), 90, out)
-            } else {
-                bitmap.compress(file.absolutePath.getCompressionFormat(), 90, out)
-            }
-        }
-
+        bitmap.compressInto(out, file.absolutePath.getCompressionFormat(), SAVED_IMAGE_QUALITY)
         writeExif(oldExif, file.toUri())
         setResult(RESULT_OK, intent)
         scanFinalPath(file.absolutePath)
@@ -960,9 +995,9 @@ class EditActivity : BaseCropActivity() {
         }
 
         ensureBackgroundThread {
-            var out: OutputStream? = null
             try {
-                out = contentResolver.openOutputStream(uri, "wt")
+                val oldExif = this.uri?.let { readExif(it) }
+                val out = contentResolver.openOutputStream(uri, "wt")
                     ?: contentResolver.openOutputStream(uri)
                 if (out == null) {
                     val (path, append) = proposeNewFilePath(uri)
@@ -974,9 +1009,8 @@ class EditActivity : BaseCropActivity() {
                     return@ensureBackgroundThread
                 }
 
-                val quality = if (isCropCommit) 100 else 90
-                bitmap.compress(getCompressionFormatFromUri(uri), quality, out)
-                out.flush()
+                val quality = if (isCropCommit) CROP_RESULT_QUALITY else SAVED_IMAGE_QUALITY
+                bitmap.compressInto(out, getCompressionFormatFromUri(uri), quality)
                 writeExif(oldExif, uri)
 
                 runOnUiThread {
@@ -990,8 +1024,6 @@ class EditActivity : BaseCropActivity() {
                 }
             } catch (e: Exception) {
                 showErrorToast(e)
-            } finally {
-                try { out?.close() } catch (_: Exception) {}
             }
         }
     }

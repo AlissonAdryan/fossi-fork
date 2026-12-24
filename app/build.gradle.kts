@@ -174,17 +174,17 @@ detekt {
 }
 
 dependencies {
-    implementation(libs.fossify.commons)
+    implementation(libs.fossify.commons) {
+        // only needed by the pattern lock, android.support.v4.content.ContextCompat covers what it uses
+        exclude(group = "com.android.support")
+    }
     implementation(libs.androidx.print)
     implementation(libs.android.image.cropper)
-    implementation(libs.exif)
     implementation(libs.android.gif.drawable)
     implementation(libs.androidx.lifecycle.runtime)
     implementation(libs.androidx.constraintlayout)
     implementation(libs.androidx.documentfile)
     implementation(libs.androidx.media3.exoplayer)
-    implementation(libs.sanselan)
-    implementation(libs.androidphotofilters)
     implementation(libs.androidsvg.aar)
     implementation(libs.gestureviews)
     implementation(libs.subsamplingscaleimageview)
@@ -203,6 +203,7 @@ dependencies {
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.androidx.paging.runtime.ktx)
     implementation(libs.androidx.viewpager2)
+    implementation(libs.androidx.profileinstaller)
 
     implementation(libs.bundles.room)
     ksp(libs.androidx.room.compiler)

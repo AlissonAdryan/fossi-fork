@@ -5,7 +5,6 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
-import androidx.core.graphics.scale
 import com.canhub.cropper.CropImageView
 import org.fossify.commons.dialogs.RadioGroupDialog
 import org.fossify.commons.extensions.checkAppSideloading
@@ -16,6 +15,7 @@ import org.fossify.commons.helpers.ensureBackgroundThread
 import org.fossify.commons.models.RadioItem
 import org.fossify.gallery.R
 import org.fossify.gallery.databinding.ActivitySetWallpaperBinding
+import org.fossify.gallery.helpers.getWallpaperSize
 
 class SetWallpaperActivity : BaseCropActivity() {
     companion object {
@@ -141,7 +141,9 @@ class SetWallpaperActivity : BaseCropActivity() {
 
         RadioGroupDialog(this, items) {
             wallpaperFlag = it as Int
-            cropImage()
+            cropImage { area ->
+                getWallpaperSize(area, wallpaperManager.desiredMinimumHeight)
+            }
         }
     }
 
@@ -154,12 +156,8 @@ class SetWallpaperActivity : BaseCropActivity() {
 
         toast(R.string.setting_wallpaper)
         ensureBackgroundThread {
-            val wantedHeight = wallpaperManager.desiredMinimumHeight
-            val ratio = wantedHeight / bitmap.height.toFloat()
-            val wantedWidth = (bitmap.width * ratio).toInt()
             try {
-                val scaledBitmap = bitmap.scale(wantedWidth, wantedHeight)
-                wallpaperManager.setBitmap(scaledBitmap, null, true, wallpaperFlag)
+                wallpaperManager.setBitmap(bitmap, null, true, wallpaperFlag)
                 setResult(RESULT_OK)
             } catch (ignored: OutOfMemoryError) {
                 toast(org.fossify.commons.R.string.out_of_memory_error)

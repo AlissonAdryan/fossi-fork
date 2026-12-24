@@ -4,6 +4,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.view.ViewGroup
 import android.widget.RelativeLayout
+import androidx.annotation.WorkerThread
 import androidx.lifecycle.lifecycleScope
 import androidx.paging.LoadState
 import androidx.paging.Pager
@@ -31,6 +32,7 @@ import kotlinx.coroutines.withContext
 import org.fossify.commons.extensions.*
 import org.fossify.commons.helpers.IS_FROM_GALLERY
 import org.fossify.commons.helpers.VIEW_TYPE_GRID
+import org.fossify.commons.helpers.ensureBackgroundThread
 import org.fossify.commons.models.FileDirItem
 import org.fossify.commons.views.MyGridLayoutManager
 import org.fossify.gallery.R
@@ -496,7 +498,15 @@ class SearchActivity : SimpleActivity(), MediaOperationsListener {
     }
 
     override fun tryDeleteFiles(fileDirItems: ArrayList<FileDirItem>, skipRecycleBin: Boolean) {
-        val filtered = fileDirItems.filter { File(it.path).isFile && it.path.isMediaFile() } as ArrayList
+        // checking many files can take long on slow storages
+        ensureBackgroundThread {
+            tryDeleteFilesBg(fileDirItems, skipRecycleBin)
+        }
+    }
+
+    @WorkerThread
+    private fun tryDeleteFilesBg(fileDirItems: ArrayList<FileDirItem>, skipRecycleBin: Boolean) {
+        val filtered = fileDirItems.filterTo(ArrayList()) { File(it.path).isFile && it.path.isMediaFile() }
         if (filtered.isEmpty()) {
             return
         }
@@ -509,7 +519,7 @@ class SearchActivity : SimpleActivity(), MediaOperationsListener {
             )
             toast(movingItems)
 
-            movePathsInRecycleBin(filtered.map { it.path } as ArrayList<String>) {
+            movePathsInRecycleBin(filtered.mapTo(ArrayList()) { it.path }) {
                 if (it) {
                     deleteFilteredFiles(filtered)
                 } else {

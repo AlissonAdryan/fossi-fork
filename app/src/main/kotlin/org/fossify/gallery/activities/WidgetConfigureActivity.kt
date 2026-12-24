@@ -2,6 +2,7 @@ package org.fossify.gallery.activities
 
 import android.app.Activity
 import android.appwidget.AppWidgetManager
+import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -9,6 +10,7 @@ import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.widget.RemoteViews
 import com.bumptech.glide.signature.ObjectKey
+import kotlinx.coroutines.launch
 import org.fossify.commons.dialogs.ColorPickerDialog
 import org.fossify.commons.extensions.*
 import org.fossify.commons.helpers.ensureBackgroundThread
@@ -16,6 +18,7 @@ import org.fossify.gallery.R
 import org.fossify.gallery.databinding.ActivityWidgetConfigBinding
 import org.fossify.gallery.dialogs.PickDirectoryDialog
 import org.fossify.gallery.extensions.*
+import org.fossify.gallery.helpers.GalleryDispatchers
 import org.fossify.gallery.helpers.MyWidgetProvider
 import org.fossify.gallery.helpers.ROUNDED_CORNERS_NONE
 import org.fossify.gallery.models.Directory
@@ -102,12 +105,14 @@ class WidgetConfigureActivity : SimpleActivity() {
         AppWidgetManager.getInstance(this)?.updateAppWidget(mWidgetId, views) ?: return
         config.showWidgetFolderName = binding.folderPickerShowFolderName.isChecked
         val widget = Widget(null, mWidgetId, mFolderPath)
-        ensureBackgroundThread {
-            widgetsDB.insertOrUpdate(widget)
-        }
-
         storeWidgetColors()
-        requestWidgetUpdate()
+
+        // the provider reads the widget from the database, so it can be notified only after it got there
+        val appContext = applicationContext
+        GalleryDispatchers.appScope.launch(GalleryDispatchers.dbWrite) {
+            appContext.widgetsDB.insertOrUpdate(widget)
+            requestWidgetUpdate(appContext)
+        }
 
         Intent().apply {
             putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, mWidgetId)
@@ -123,10 +128,10 @@ class WidgetConfigureActivity : SimpleActivity() {
         }
     }
 
-    private fun requestWidgetUpdate() {
-        Intent(AppWidgetManager.ACTION_APPWIDGET_UPDATE, null, this, MyWidgetProvider::class.java).apply {
+    private fun requestWidgetUpdate(context: Context) {
+        Intent(AppWidgetManager.ACTION_APPWIDGET_UPDATE, null, context, MyWidgetProvider::class.java).apply {
             putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, intArrayOf(mWidgetId))
-            sendBroadcast(this)
+            context.sendBroadcast(this)
         }
     }
 

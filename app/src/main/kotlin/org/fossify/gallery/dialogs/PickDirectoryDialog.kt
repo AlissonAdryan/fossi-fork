@@ -6,6 +6,14 @@ import android.widget.Toast
 import androidx.activity.addCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.recyclerview.widget.RecyclerView
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.fossify.commons.activities.BaseSimpleActivity
 import org.fossify.commons.dialogs.FilePickerDialog
 import org.fossify.commons.extensions.beGone
@@ -34,8 +42,11 @@ import org.fossify.gallery.extensions.getCachedDirectories
 import org.fossify.gallery.extensions.getDirsToShow
 import org.fossify.gallery.extensions.getDistinctPath
 import org.fossify.gallery.extensions.getSortedDirectories
+import org.fossify.gallery.helpers.GalleryDispatchers
+import org.fossify.gallery.helpers.SEARCH_DEBOUNCE_MS
 import org.fossify.gallery.models.Directory
 
+@Suppress("TooManyFunctions")
 class PickDirectoryDialog(
     val activity: BaseSimpleActivity,
     val sourcePath: String,
@@ -58,6 +69,11 @@ class PickDirectoryDialog(
     private val searchEditText = searchView.binding.topToolbarSearch
     private val searchBarContainer = searchView.binding.searchBarContainer
 
+    // everything started by the dialog ends with it
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var searchJob: Job? = null
+    private var showDirectoriesJob: Job? = null
+
     init {
         (binding.directoriesGrid.layoutManager as MyGridLayoutManager).apply {
             orientation = if (activity.config.scrollHorizontally && isGridViewType) RecyclerView.HORIZONTAL else RecyclerView.VERTICAL
@@ -79,6 +95,7 @@ class PickDirectoryDialog(
         builder.apply {
             activity.setupDialogStuff(binding.root, this, org.fossify.commons.R.string.select_destination) { alertDialog ->
                 dialog = alertDialog
+                alertDialog.setOnDismissListener { scope.cancel() }
                 binding.directoriesShowHidden.beVisibleIf(!context.config.shouldShowHidden)
                 binding.directoriesShowHidden.setOnClickListener {
                     activity.handleHiddenFolderPasswordProtection {
@@ -151,17 +168,25 @@ class PickDirectoryDialog(
     }
 
     private fun filterFolderListBySearchQuery(query: String) {
-        val adapter = binding.directoriesGrid.adapter as? DirectoryAdapter
-        val dirsToShow = if (query.isNotEmpty()) {
-            allDirectories.filter { it.name.contains(query, true) }.toMutableList() as ArrayList
-        } else {
-            ArrayList(allDirectories)
-        }
-        checkPlaceholderVisibility(dirsToShow)
+        searchJob?.cancel()
+        searchJob = scope.launch {
+            if (query.isNotEmpty()) {
+                delay(SEARCH_DEBOUNCE_MS)
+            }
 
-        val filteredFolderListUpdated = adapter?.dirs != dirsToShow
-        if (filteredFolderListUpdated) {
-            adapter?.updateDirs(dirsToShow)
+            val directories = allDirectories
+            val dirsToShow = withContext(GalleryDispatchers.cpuCompute) {
+                directories.filterTo(ArrayList()) { query.isEmpty() || it.name.contains(query, true) }
+            }
+            showSearchResults(dirsToShow)
+        }
+    }
+
+    private fun showSearchResults(dirsToShow: ArrayList<Directory>) {
+        checkPlaceholderVisibility(dirsToShow)
+        val adapter = binding.directoriesGrid.adapter as? DirectoryAdapter ?: return
+        if (adapter.dirs != dirsToShow) {
+            adapter.updateDirs(dirsToShow)
 
             binding.directoriesGrid.apply {
                 post {
@@ -192,8 +217,8 @@ class PickDirectoryDialog(
                 }
                 val sorted = activity.getSortedDirectories(activity.addTempFolderIfNeeded(it))
 
-                activity.runOnUiThread {
-                    allDirectories.clear()
+                scope.launch {
+                    allDirectories = ArrayList()
                     gotDirectories(sorted)
                 }
             }
@@ -221,19 +246,31 @@ class PickDirectoryDialog(
 
     private fun gotDirectories(newDirs: ArrayList<Directory>) {
         if (allDirectories.isEmpty()) {
-            allDirectories = newDirs.clone() as ArrayList<Directory>
+            allDirectories = ArrayList(newDirs)
         }
 
-        val distinctDirs = newDirs.filter { showFavoritesBin || (!it.isRecycleBin() && !it.areFavorites()) }.distinctBy { it.path.getDistinctPath() }
-            .toMutableList() as ArrayList<Directory>
-        val sortedDirs = activity.getSortedDirectories(distinctDirs)
-        val dirs = activity.getDirsToShow(sortedDirs, allDirectories, currentPathPrefix).clone() as ArrayList<Directory>
+        val directories = allDirectories
+        val pathPrefix = currentPathPrefix
+        showDirectoriesJob?.cancel()
+        showDirectoriesJob = scope.launch {
+            val dirs = withContext(GalleryDispatchers.cpuCompute) {
+                val distinctDirs = newDirs
+                    .filter { showFavoritesBin || (!it.isRecycleBin() && !it.areFavorites()) }
+                    .distinctBy { it.path.getDistinctPath() }
+                val sortedDirs = activity.getSortedDirectories(ArrayList(distinctDirs))
+                ArrayList(activity.getDirsToShow(sortedDirs, directories, pathPrefix))
+            }
+            showDirectories(dirs)
+        }
+    }
+
+    private fun showDirectories(dirs: ArrayList<Directory>) {
         if (dirs.hashCode() == shownDirectories.hashCode()) {
             return
         }
 
         shownDirectories = dirs
-        val adapter = DirectoryAdapter(activity, dirs.clone() as ArrayList<Directory>, null, binding.directoriesGrid, true) {
+        val adapter = DirectoryAdapter(activity, ArrayList(dirs), null, binding.directoriesGrid, true) {
             val clickedDir = it as Directory
             val path = clickedDir.path
             if (clickedDir.subfoldersCount == 1 || !activity.config.groupDirectSubfolders) {

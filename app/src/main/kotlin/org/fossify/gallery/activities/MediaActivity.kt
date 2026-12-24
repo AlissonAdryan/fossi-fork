@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.view.ViewGroup
 import android.widget.RelativeLayout
+import androidx.annotation.WorkerThread
 import androidx.core.net.toUri
 import androidx.lifecycle.lifecycleScope
 import androidx.paging.LoadState
@@ -86,7 +87,6 @@ import org.fossify.gallery.dialogs.ChangeViewTypeDialog
 import org.fossify.gallery.dialogs.FilterMediaDialog
 import org.fossify.gallery.dialogs.GrantAllFilesDialog
 import org.fossify.gallery.extensions.config
-import org.fossify.gallery.extensions.deleteDBPath
 import org.fossify.gallery.extensions.directoryDB
 import org.fossify.gallery.extensions.emptyAndDisableTheRecycleBin
 import org.fossify.gallery.extensions.emptyTheRecycleBin
@@ -1566,8 +1566,16 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     }
 
     override fun tryDeleteFiles(fileDirItems: ArrayList<FileDirItem>, skipRecycleBin: Boolean) {
+        // checking many files can take long on slow storages
+        ensureBackgroundThread {
+            tryDeleteFilesBg(fileDirItems, skipRecycleBin)
+        }
+    }
+
+    @WorkerThread
+    private fun tryDeleteFilesBg(fileDirItems: ArrayList<FileDirItem>, skipRecycleBin: Boolean) {
         val filtered = fileDirItems
-            .filter { !getIsPathDirectory(it.path) && it.path.isMediaFile() } as ArrayList
+            .filterTo(ArrayList()) { !getIsPathDirectory(it.path) && it.path.isMediaFile() }
         if (filtered.isEmpty()) {
             return
         }
@@ -1584,7 +1592,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
             )
             toast(movingItems)
 
-            movePathsInRecycleBin(filtered.map { it.path } as ArrayList<String>) {
+            movePathsInRecycleBin(filtered.mapTo(ArrayList()) { it.path }) {
                 if (it) {
                     deleteFilteredFiles(filtered)
                 } else {
@@ -1622,12 +1630,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
             mLegacyMedia.removeAll { deletedPaths.contains((it as? Medium)?.path) }
 
             ensureBackgroundThread {
-                val useRecycleBin = config.useRecycleBin
-                filtered.forEach {
-                    if (it.path.startsWith(recycleBinPath) || !useRecycleBin) {
-                        deleteDBPath(it.path)
-                    }
-                }
+                mediaDB.deleteMediaByPathsBatched(getPathsToForget(filtered, skipRecycleBin))
             }
 
             if (mLegacyMedia.isEmpty()) {
@@ -1638,13 +1641,18 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         }
     }
 
+    /** Database paths of the files that got deleted permanently. */
+    private fun getPathsToForget(deleted: List<FileDirItem>, skipRecycleBin: Boolean): List<String> {
+        val binPath = recycleBinPath
+        val wereAllDeleted = !config.useRecycleBin || skipRecycleBin
+        return deleted
+            .filter { wereAllDeleted || it.path.startsWith(binPath) }
+            .map { it.path.replaceFirst(binPath, RECYCLE_BIN) }
+    }
+
     private fun deletePagedMediaFromDb(filtered: ArrayList<FileDirItem>, skipRecycleBin: Boolean) {
         GalleryDispatchers.appScope.launch(GalleryDispatchers.dbWrite) {
-            val useRecycleBin = config.useRecycleBin
-            val binDir = recycleBinPath
-            val pathsToDelete = filtered
-                .filter { item -> item.path.startsWith(binDir) || !useRecycleBin || skipRecycleBin }
-                .map { item -> item.path.replaceFirst(binDir, RECYCLE_BIN) }
+            val pathsToDelete = getPathsToForget(filtered, skipRecycleBin)
             if (pathsToDelete.isNotEmpty()) {
                 try {
                     mediaDB.deleteMediaByPathsBatched(pathsToDelete)

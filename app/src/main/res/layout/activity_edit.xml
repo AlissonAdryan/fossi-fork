@@ -62,12 +62,12 @@
             app:layout_constraintTop_toTopOf="parent"
             app:layout_constraintVertical_bias="0" />
 
-        <org.fossify.gallery.views.EditorDrawCanvas
-            android:id="@+id/editor_draw_canvas"
+        <ViewStub
+            android:id="@+id/editor_draw_canvas_stub"
             android:layout_width="0dp"
             android:layout_height="0dp"
-            android:background="@android:color/transparent"
-            android:visibility="gone"
+            android:inflatedId="@+id/editor_draw_canvas"
+            android:layout="@layout/editor_draw_canvas"
             app:layout_constraintBottom_toTopOf="@id/bottom_actions_barrier"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintStart_toStartOf="parent"

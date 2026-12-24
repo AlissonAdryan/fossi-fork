@@ -5,18 +5,37 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Bundle
 import android.text.TextUtils
+import android.view.ViewGroup
+import android.widget.TextView
 import android.widget.Toast
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.launch
 import org.fossify.commons.dialogs.*
 import org.fossify.commons.extensions.*
 import org.fossify.commons.helpers.*
 import org.fossify.commons.models.RadioItem
 import org.fossify.gallery.R
+import org.fossify.gallery.adapters.SettingsSection
+import org.fossify.gallery.adapters.SettingsSectionsAdapter
 import org.fossify.gallery.databinding.ActivitySettingsBinding
+import org.fossify.gallery.databinding.SettingsSectionBottomActionsBinding
+import org.fossify.gallery.databinding.SettingsSectionColorsBinding
+import org.fossify.gallery.databinding.SettingsSectionDeepZoomBinding
+import org.fossify.gallery.databinding.SettingsSectionExtendedDetailsBinding
+import org.fossify.gallery.databinding.SettingsSectionFileOperationsBinding
+import org.fossify.gallery.databinding.SettingsSectionFullscreenBinding
+import org.fossify.gallery.databinding.SettingsSectionGeneralBinding
+import org.fossify.gallery.databinding.SettingsSectionMigratingBinding
+import org.fossify.gallery.databinding.SettingsSectionRecycleBinBinding
+import org.fossify.gallery.databinding.SettingsSectionScrollingBinding
+import org.fossify.gallery.databinding.SettingsSectionSecurityBinding
+import org.fossify.gallery.databinding.SettingsSectionThumbnailsBinding
+import org.fossify.gallery.databinding.SettingsSectionVideosBinding
 import org.fossify.gallery.dialogs.*
 import org.fossify.gallery.extensions.*
 import org.fossify.gallery.helpers.*
+import org.fossify.gallery.jobs.RecycleBinCleanupWorker
 import org.fossify.gallery.models.AlbumCover
 import java.io.File
 import java.io.InputStream
@@ -31,6 +50,21 @@ class SettingsActivity : SimpleActivity() {
         private const val SELECT_IMPORT_FAVORITES_FILE_INTENT = 3
     }
 
+    // every section gets inflated only when it is about to be scrolled into view
+    private lateinit var sectionsAdapter: SettingsSectionsAdapter
+    private lateinit var colorsSection: SettingsSectionColorsBinding
+    private lateinit var generalSection: SettingsSectionGeneralBinding
+    private lateinit var videosSection: SettingsSectionVideosBinding
+    private lateinit var thumbnailsSection: SettingsSectionThumbnailsBinding
+    private lateinit var scrollingSection: SettingsSectionScrollingBinding
+    private lateinit var fullscreenSection: SettingsSectionFullscreenBinding
+    private lateinit var deepZoomSection: SettingsSectionDeepZoomBinding
+    private lateinit var extendedDetailsSection: SettingsSectionExtendedDetailsBinding
+    private lateinit var securitySection: SettingsSectionSecurityBinding
+    private lateinit var fileOperationsSection: SettingsSectionFileOperationsBinding
+    private lateinit var bottomActionsSection: SettingsSectionBottomActionsBinding
+    private lateinit var recycleBinSection: SettingsSectionRecycleBinBinding
+    private lateinit var migratingSection: SettingsSectionMigratingBinding
     private var mRecycleBinContentSize = 0L
     private val binding by viewBinding(ActivitySettingsBinding::inflate)
 
@@ -40,19 +74,133 @@ class SettingsActivity : SimpleActivity() {
 
         setupEdgeToEdge(
             padTopSystem = listOf(binding.settingsAppbar),
-            padBottomSystem = listOf(binding.settingsNestedScrollview)
+            padBottomSystem = listOf(binding.settingsList)
         )
-        setupMaterialScrollListener(binding.settingsNestedScrollview, binding.settingsAppbar)
+        setupMaterialScrollListener(binding.settingsList, binding.settingsAppbar)
+        setupSections()
     }
 
     override fun onResume() {
         super.onResume()
         setupTopAppBar(binding.settingsAppbar, NavigationIcon.Arrow)
-        setupSettingItems()
+        sectionsAdapter.refreshCreatedSections()
     }
 
-    private fun setupSettingItems() {
+    private fun setupSections() {
+        sectionsAdapter = SettingsSectionsAdapter(
+            listOf(
+                SettingsSection(
+                    inflate = { inflater, parent ->
+                        colorsSection = SettingsSectionColorsBinding.inflate(inflater, parent, false)
+                        colorsSection.root
+                    },
+                    bind = ::setupColorsSection
+                ),
+                SettingsSection(
+                    inflate = { inflater, parent ->
+                        generalSection = SettingsSectionGeneralBinding.inflate(inflater, parent, false)
+                        generalSection.root
+                    },
+                    bind = ::setupGeneralSection
+                ),
+                SettingsSection(
+                    inflate = { inflater, parent ->
+                        videosSection = SettingsSectionVideosBinding.inflate(inflater, parent, false)
+                        videosSection.root
+                    },
+                    bind = ::setupVideosSection
+                ),
+                SettingsSection(
+                    inflate = { inflater, parent ->
+                        thumbnailsSection = SettingsSectionThumbnailsBinding.inflate(inflater, parent, false)
+                        thumbnailsSection.root
+                    },
+                    bind = ::setupThumbnailsSection
+                ),
+                SettingsSection(
+                    inflate = { inflater, parent ->
+                        scrollingSection = SettingsSectionScrollingBinding.inflate(inflater, parent, false)
+                        scrollingSection.root
+                    },
+                    bind = ::setupScrollingSection
+                ),
+                SettingsSection(
+                    inflate = { inflater, parent ->
+                        fullscreenSection = SettingsSectionFullscreenBinding.inflate(inflater, parent, false)
+                        fullscreenSection.root
+                    },
+                    bind = ::setupFullscreenSection
+                ),
+                SettingsSection(
+                    inflate = { inflater, parent ->
+                        deepZoomSection = SettingsSectionDeepZoomBinding.inflate(inflater, parent, false)
+                        deepZoomSection.root
+                    },
+                    bind = ::setupDeepZoomSection
+                ),
+                SettingsSection(
+                    inflate = { inflater, parent ->
+                        extendedDetailsSection = SettingsSectionExtendedDetailsBinding.inflate(inflater, parent, false)
+                        extendedDetailsSection.root
+                    },
+                    bind = ::setupExtendedDetailsSection
+                ),
+                SettingsSection(
+                    inflate = { inflater, parent ->
+                        securitySection = SettingsSectionSecurityBinding.inflate(inflater, parent, false)
+                        securitySection.root
+                    },
+                    bind = ::setupSecuritySection
+                ),
+                SettingsSection(
+                    inflate = { inflater, parent ->
+                        fileOperationsSection = SettingsSectionFileOperationsBinding.inflate(inflater, parent, false)
+                        fileOperationsSection.root
+                    },
+                    bind = ::setupFileOperationsSection
+                ),
+                SettingsSection(
+                    inflate = { inflater, parent ->
+                        bottomActionsSection = SettingsSectionBottomActionsBinding.inflate(inflater, parent, false)
+                        bottomActionsSection.root
+                    },
+                    bind = ::setupBottomActionsSection
+                ),
+                SettingsSection(
+                    inflate = { inflater, parent ->
+                        recycleBinSection = SettingsSectionRecycleBinBinding.inflate(inflater, parent, false)
+                        recycleBinSection.root
+                    },
+                    bind = ::setupRecycleBinSection
+                ),
+                SettingsSection(
+                    inflate = { inflater, parent ->
+                        migratingSection = SettingsSectionMigratingBinding.inflate(inflater, parent, false)
+                        migratingSection.root
+                    },
+                    bind = ::setupMigratingSection
+                )
+            )
+        )
+
+        binding.settingsList.apply {
+            // keep the sections once they got created, they are all different
+            setItemViewCacheSize(sectionsAdapter.itemCount)
+            adapter = sectionsAdapter
+        }
+    }
+
+    private fun updateSectionColors(section: ViewGroup, label: TextView) {
+        updateTextColors(section)
+        label.setTextColor(getProperPrimaryColor())
+    }
+
+    private fun setupColorsSection() {
         setupCustomizeColors()
+        updateSectionColors(colorsSection.root, colorsSection.settingsColorCustomizationSectionLabel)
+    }
+
+    private fun setupGeneralSection() {
         setupUseEnglish()
         setupLanguage()
         setupChangeDateTimeFormat()
@@ -62,79 +210,108 @@ class SettingsActivity : SimpleActivity() {
         setupManageHiddenFolders()
         setupSearchAllFiles()
         setupShowHiddenItems()
+        updateSectionColors(generalSection.root, generalSection.settingsGeneralSettingsLabel)
+    }
+
+    private fun setupVideosSection() {
         setupAutoplayVideos()
         setupRememberLastVideo()
         setupLoopVideos()
         setupOpenVideosOnSeparateScreen()
         setupOnVideoTap()
-        setupMaxBrightness()
-        setupUltraHdrRendering()
+        setupAllowVideoGestures()
+        updateSectionColors(videosSection.root, videosSection.settingsVideosLabel)
+    }
+
+    private fun setupThumbnailsSection() {
         setupCropThumbnails()
         setupAnimateGifs()
-        setupDarkBackground()
+        setupFileThumbnailStyle()
+        setupFolderThumbnailStyle()
+        updateSectionColors(thumbnailsSection.root, thumbnailsSection.settingsThumbnailsLabel)
+    }
+
+    private fun setupScrollingSection() {
         setupScrollHorizontally()
+        setupEnablePullToRefresh()
+        updateSectionColors(scrollingSection.root, scrollingSection.settingsScrollingLabel)
+    }
+
+    private fun setupFullscreenSection() {
+        setupMaxBrightness()
+        setupUltraHdrRendering()
+        setupDarkBackground()
         setupScreenRotation()
         setupHideSystemUI()
+        setupKeepScreenOn()
+        setupAllowPhotoGestures()
+        setupAllowDownGesture()
+        setupShowNotch()
+        setupAllowInstantChange()
+        updateSectionColors(fullscreenSection.root, fullscreenSection.settingsFullscreenMediaLabel)
+    }
+
+    private fun setupDeepZoomSection() {
+        setupAllowRotatingWithGestures()
+        setupAllowZoomingImages()
+        setupShowHighestQuality()
+        setupAllowOneToOneZoom()
+        updateSectionColors(deepZoomSection.root, deepZoomSection.settingsDeepZoomableImagesLabel)
+    }
+
+    private fun setupExtendedDetailsSection() {
+        setupShowExtendedDetails()
+        setupHideExtendedDetails()
+        setupManageExtendedDetails()
+        updateSectionColors(extendedDetailsSection.root, extendedDetailsSection.settingsExtendedDetailsLabel)
+    }
+
+    private fun setupSecuritySection() {
         setupHiddenItemPasswordProtection()
         setupExcludedItemPasswordProtection()
         setupAppPasswordProtection()
         setupFileDeletionPasswordProtection()
+        updateSectionColors(securitySection.root, securitySection.settingsSecurityLabel)
+    }
+
+    private fun setupFileOperationsSection() {
         setupDeleteEmptyFolders()
-        setupKeepScreenOn()
-        setupAllowPhotoGestures()
-        setupAllowVideoGestures()
-        setupAllowDownGesture()
-        setupAllowRotatingWithGestures()
-        setupShowNotch()
-        setupBottomActions()
-        setupFileThumbnailStyle()
-        setupFolderThumbnailStyle()
         setupKeepLastModified()
-        setupEnablePullToRefresh()
-        setupAllowZoomingImages()
-        setupShowHighestQuality()
-        setupAllowOneToOneZoom()
-        setupAllowInstantChange()
-        setupShowExtendedDetails()
-        setupHideExtendedDetails()
-        setupManageExtendedDetails()
         setupSkipDeleteConfirmation()
+        updateSectionColors(fileOperationsSection.root, fileOperationsSection.settingsFileOperationsLabel)
+    }
+
+    private fun setupBottomActionsSection() {
+        setupBottomActions()
         setupManageBottomActions()
+        updateSectionColors(bottomActionsSection.root, bottomActionsSection.settingsBottomActionsLabel)
+    }
+
+    private fun setupRecycleBinSection() {
         setupUseRecycleBin()
+        setupAutoCleanRecycleBin()
         setupShowRecycleBin()
         setupShowRecycleBinLast()
         setupEmptyRecycleBin()
-        updateTextColors(binding.settingsHolder)
+        updateSectionColors(recycleBinSection.root, recycleBinSection.settingsRecycleBinLabel)
+    }
+
+    private fun setupMigratingSection() {
         setupClearCache()
         setupExportFavorites()
         setupImportFavorites()
         setupExportSettings()
         setupImportSettings()
-
-        arrayOf(
-            binding.settingsColorCustomizationSectionLabel,
-            binding.settingsGeneralSettingsLabel,
-            binding.settingsVideosLabel,
-            binding.settingsThumbnailsLabel,
-            binding.settingsScrollingLabel,
-            binding.settingsFullscreenMediaLabel,
-            binding.settingsDeepZoomableImagesLabel,
-            binding.settingsExtendedDetailsLabel,
-            binding.settingsSecurityLabel,
-            binding.settingsFileOperationsLabel,
-            binding.settingsBottomActionsLabel,
-            binding.settingsRecycleBinLabel,
-            binding.settingsMigratingLabel
-        ).forEach {
-            it.setTextColor(getProperPrimaryColor())
-        }
+        updateSectionColors(migratingSection.root, migratingSection.settingsMigratingLabel)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, resultData: Intent?) {
         super.onActivityResult(requestCode, resultCode, resultData)
         if (requestCode == PICK_IMPORT_SOURCE_INTENT && resultCode == Activity.RESULT_OK && resultData != null && resultData.data != null) {
-            val inputStream = contentResolver.openInputStream(resultData.data!!)
-            parseFile(inputStream)
+            val uri = resultData.data!!
+            ensureBackgroundThread {
+                parseFile(contentResolver.openInputStream(uri))
+            }
         } else if (requestCode == SELECT_EXPORT_FAVORITES_FILE_INTENT && resultCode == Activity.RESULT_OK && resultData != null && resultData.data != null) {
             val outputStream = contentResolver.openOutputStream(resultData.data!!)
             exportFavoritesTo(outputStream)
@@ -145,39 +322,41 @@ class SettingsActivity : SimpleActivity() {
     }
 
     private fun setupCustomizeColors() {
-        binding.settingsColorCustomizationHolder.setOnClickListener {
+        colorsSection.settingsColorCustomizationHolder.setOnClickListener {
             startCustomizationActivity()
         }
     }
 
     private fun setupUseEnglish() {
-        binding.settingsUseEnglishHolder.beVisibleIf((config.wasUseEnglishToggled || Locale.getDefault().language != "en") && !isTiramisuPlus())
-        binding.settingsUseEnglish.isChecked = config.useEnglish
-        binding.settingsUseEnglishHolder.setOnClickListener {
-            binding.settingsUseEnglish.toggle()
-            config.useEnglish = binding.settingsUseEnglish.isChecked
+        generalSection.settingsUseEnglishHolder.beVisibleIf(
+            (config.wasUseEnglishToggled || Locale.getDefault().language != "en") && !isTiramisuPlus()
+        )
+        generalSection.settingsUseEnglish.isChecked = config.useEnglish
+        generalSection.settingsUseEnglishHolder.setOnClickListener {
+            generalSection.settingsUseEnglish.toggle()
+            config.useEnglish = generalSection.settingsUseEnglish.isChecked
             exitProcess(0)
         }
     }
 
     private fun setupLanguage() {
-        binding.settingsLanguage.text = Locale.getDefault().displayLanguage
-        binding.settingsLanguageHolder.beVisibleIf(isTiramisuPlus())
-        binding.settingsLanguageHolder.setOnClickListener {
+        generalSection.settingsLanguage.text = Locale.getDefault().displayLanguage
+        generalSection.settingsLanguageHolder.beVisibleIf(isTiramisuPlus())
+        generalSection.settingsLanguageHolder.setOnClickListener {
             launchChangeAppLanguageIntent()
         }
     }
 
     private fun setupChangeDateTimeFormat() {
-        binding.settingsChangeDateTimeFormatHolder.setOnClickListener {
+        generalSection.settingsChangeDateTimeFormatHolder.setOnClickListener {
             ChangeDateTimeFormatDialog(this) {}
         }
     }
 
     private fun setupFileLoadingPriority() {
-        binding.settingsFileLoadingPriorityHolder.beGoneIf(isRPlus() && !isExternalStorageManager())
-        binding.settingsFileLoadingPriority.text = getFileLoadingPriorityText()
-        binding.settingsFileLoadingPriorityHolder.setOnClickListener {
+        generalSection.settingsFileLoadingPriorityHolder.beGoneIf(isRPlus() && !isExternalStorageManager())
+        generalSection.settingsFileLoadingPriority.text = getFileLoadingPriorityText()
+        generalSection.settingsFileLoadingPriorityHolder.setOnClickListener {
             val items = arrayListOf(
                 RadioItem(PRIORITY_SPEED, getString(R.string.speed)),
                 RadioItem(PRIORITY_COMPROMISE, getString(R.string.compromise)),
@@ -186,7 +365,7 @@ class SettingsActivity : SimpleActivity() {
 
             RadioGroupDialog(this@SettingsActivity, items, config.fileLoadingPriority) {
                 config.fileLoadingPriority = it as Int
-                binding.settingsFileLoadingPriority.text = getFileLoadingPriorityText()
+                generalSection.settingsFileLoadingPriority.text = getFileLoadingPriorityText()
             }
         }
     }
@@ -201,13 +380,13 @@ class SettingsActivity : SimpleActivity() {
 
     private fun setupManageIncludedFolders() {
         if (isRPlus() && !isExternalStorageManager()) {
-            binding.settingsManageIncludedFolders.text =
+            generalSection.settingsManageIncludedFolders.text =
                 "${getString(R.string.manage_included_folders)} (${getString(org.fossify.commons.R.string.no_permission)})"
         } else {
-            binding.settingsManageIncludedFolders.setText(R.string.manage_included_folders)
+            generalSection.settingsManageIncludedFolders.setText(R.string.manage_included_folders)
         }
 
-        binding.settingsManageIncludedFoldersHolder.setOnClickListener {
+        generalSection.settingsManageIncludedFoldersHolder.setOnClickListener {
             if (isRPlus() && !isExternalStorageManager()) {
                 GrantAllFilesDialog(this)
             } else {
@@ -217,7 +396,7 @@ class SettingsActivity : SimpleActivity() {
     }
 
     private fun setupManageExcludedFolders() {
-        binding.settingsManageExcludedFoldersHolder.setOnClickListener {
+        generalSection.settingsManageExcludedFoldersHolder.setOnClickListener {
             handleExcludedFolderPasswordProtection {
                 startActivity(Intent(this, ExcludedFoldersActivity::class.java))
             }
@@ -225,8 +404,8 @@ class SettingsActivity : SimpleActivity() {
     }
 
     private fun setupManageHiddenFolders() {
-        binding.settingsManageHiddenFoldersHolder.beGoneIf(isQPlus())
-        binding.settingsManageHiddenFoldersHolder.setOnClickListener {
+        generalSection.settingsManageHiddenFoldersHolder.beGoneIf(isQPlus())
+        generalSection.settingsManageHiddenFoldersHolder.setOnClickListener {
             handleHiddenFolderPasswordProtection {
                 startActivity(Intent(this, HiddenFoldersActivity::class.java))
             }
@@ -235,14 +414,14 @@ class SettingsActivity : SimpleActivity() {
 
     private fun setupShowHiddenItems() {
         if (isRPlus() && !isExternalStorageManager()) {
-            binding.settingsShowHiddenItems.text =
+            generalSection.settingsShowHiddenItems.text =
                 "${getString(org.fossify.commons.R.string.show_hidden_items)} (${getString(org.fossify.commons.R.string.no_permission)})"
         } else {
-            binding.settingsShowHiddenItems.setText(org.fossify.commons.R.string.show_hidden_items)
+            generalSection.settingsShowHiddenItems.setText(org.fossify.commons.R.string.show_hidden_items)
         }
 
-        binding.settingsShowHiddenItems.isChecked = config.showHiddenMedia
-        binding.settingsShowHiddenItemsHolder.setOnClickListener {
+        generalSection.settingsShowHiddenItems.isChecked = config.showHiddenMedia
+        generalSection.settingsShowHiddenItemsHolder.setOnClickListener {
             if (isRPlus() && !isExternalStorageManager()) {
                 GrantAllFilesDialog(this)
             } else if (config.showHiddenMedia) {
@@ -256,53 +435,53 @@ class SettingsActivity : SimpleActivity() {
     }
 
     private fun toggleHiddenItems() {
-        binding.settingsShowHiddenItems.toggle()
-        config.showHiddenMedia = binding.settingsShowHiddenItems.isChecked
+        generalSection.settingsShowHiddenItems.toggle()
+        config.showHiddenMedia = generalSection.settingsShowHiddenItems.isChecked
     }
 
     private fun setupSearchAllFiles() {
-        binding.settingsSearchAllFiles.isChecked = config.searchAllFilesByDefault
-        binding.settingsSearchAllFilesHolder.setOnClickListener {
-            binding.settingsSearchAllFiles.toggle()
-            config.searchAllFilesByDefault = binding.settingsSearchAllFiles.isChecked
+        generalSection.settingsSearchAllFiles.isChecked = config.searchAllFilesByDefault
+        generalSection.settingsSearchAllFilesHolder.setOnClickListener {
+            generalSection.settingsSearchAllFiles.toggle()
+            config.searchAllFilesByDefault = generalSection.settingsSearchAllFiles.isChecked
         }
     }
 
     private fun setupAutoplayVideos() {
-        binding.settingsAutoplayVideos.isChecked = config.autoplayVideos
-        binding.settingsAutoplayVideosHolder.setOnClickListener {
-            binding.settingsAutoplayVideos.toggle()
-            config.autoplayVideos = binding.settingsAutoplayVideos.isChecked
+        videosSection.settingsAutoplayVideos.isChecked = config.autoplayVideos
+        videosSection.settingsAutoplayVideosHolder.setOnClickListener {
+            videosSection.settingsAutoplayVideos.toggle()
+            config.autoplayVideos = videosSection.settingsAutoplayVideos.isChecked
         }
     }
 
     private fun setupRememberLastVideo() {
-        binding.settingsRememberLastVideoPosition.isChecked = config.rememberLastVideoPosition
-        binding.settingsRememberLastVideoPositionHolder.setOnClickListener {
-            binding.settingsRememberLastVideoPosition.toggle()
-            config.rememberLastVideoPosition = binding.settingsRememberLastVideoPosition.isChecked
+        videosSection.settingsRememberLastVideoPosition.isChecked = config.rememberLastVideoPosition
+        videosSection.settingsRememberLastVideoPositionHolder.setOnClickListener {
+            videosSection.settingsRememberLastVideoPosition.toggle()
+            config.rememberLastVideoPosition = videosSection.settingsRememberLastVideoPosition.isChecked
         }
     }
 
     private fun setupLoopVideos() {
-        binding.settingsLoopVideos.isChecked = config.loopVideos
-        binding.settingsLoopVideosHolder.setOnClickListener {
-            binding.settingsLoopVideos.toggle()
-            config.loopVideos = binding.settingsLoopVideos.isChecked
+        videosSection.settingsLoopVideos.isChecked = config.loopVideos
+        videosSection.settingsLoopVideosHolder.setOnClickListener {
+            videosSection.settingsLoopVideos.toggle()
+            config.loopVideos = videosSection.settingsLoopVideos.isChecked
         }
     }
 
     private fun setupOpenVideosOnSeparateScreen() {
-        binding.settingsOpenVideosOnSeparateScreen.isChecked = config.gestureVideoPlayer
-        binding.settingsOpenVideosOnSeparateScreenHolder.setOnClickListener {
-            binding.settingsOpenVideosOnSeparateScreen.toggle()
-            config.gestureVideoPlayer = binding.settingsOpenVideosOnSeparateScreen.isChecked
+        videosSection.settingsOpenVideosOnSeparateScreen.isChecked = config.gestureVideoPlayer
+        videosSection.settingsOpenVideosOnSeparateScreenHolder.setOnClickListener {
+            videosSection.settingsOpenVideosOnSeparateScreen.toggle()
+            config.gestureVideoPlayer = videosSection.settingsOpenVideosOnSeparateScreen.isChecked
         }
     }
 
     private fun setupOnVideoTap() {
-        binding.settingsOnVideoTap.text = getVideoPlayerTypeText()
-        binding.settingsOnVideoTapHolder.setOnClickListener {
+        videosSection.settingsOnVideoTap.text = getVideoPlayerTypeText()
+        videosSection.settingsOnVideoTapHolder.setOnClickListener {
             val items = arrayListOf(
                 RadioItem(VIDEO_PLAYER_APP, getString(R.string.open_in_app_player)),
                 RadioItem(VIDEO_PLAYER_SYSTEM, getString(R.string.open_system_default_player))
@@ -314,7 +493,7 @@ class SettingsActivity : SimpleActivity() {
                 checkedItemId = config.videoPlayerType
             ) {
                 config.videoPlayerType = it as Int
-                binding.settingsOnVideoTap.text = getVideoPlayerTypeText()
+                videosSection.settingsOnVideoTap.text = getVideoPlayerTypeText()
             }
         }
     }
@@ -327,76 +506,76 @@ class SettingsActivity : SimpleActivity() {
     )
 
     private fun setupMaxBrightness() {
-        binding.settingsMaxBrightness.isChecked = config.maxBrightness
-        binding.settingsMaxBrightnessHolder.setOnClickListener {
-            binding.settingsMaxBrightness.toggle()
-            config.maxBrightness = binding.settingsMaxBrightness.isChecked
+        fullscreenSection.settingsMaxBrightness.isChecked = config.maxBrightness
+        fullscreenSection.settingsMaxBrightnessHolder.setOnClickListener {
+            fullscreenSection.settingsMaxBrightness.toggle()
+            config.maxBrightness = fullscreenSection.settingsMaxBrightness.isChecked
         }
     }
 
     private fun setupUltraHdrRendering() {
-        binding.settingsUltraHdrRenderingHolder.beVisibleIf(ColorModeHelper.isGainmapSupported())
-        binding.settingsUltraHdrRendering.isChecked = config.ultraHdrRendering
-        binding.settingsUltraHdrRenderingHolder.setOnClickListener {
-            binding.settingsUltraHdrRendering.toggle()
-            config.ultraHdrRendering = binding.settingsUltraHdrRendering.isChecked
+        fullscreenSection.settingsUltraHdrRenderingHolder.beVisibleIf(ColorModeHelper.isGainmapSupported())
+        fullscreenSection.settingsUltraHdrRendering.isChecked = config.ultraHdrRendering
+        fullscreenSection.settingsUltraHdrRenderingHolder.setOnClickListener {
+            fullscreenSection.settingsUltraHdrRendering.toggle()
+            config.ultraHdrRendering = fullscreenSection.settingsUltraHdrRendering.isChecked
         }
     }
 
     private fun setupCropThumbnails() {
-        binding.settingsCropThumbnails.isChecked = config.cropThumbnails
-        binding.settingsCropThumbnailsHolder.setOnClickListener {
-            binding.settingsCropThumbnails.toggle()
-            config.cropThumbnails = binding.settingsCropThumbnails.isChecked
+        thumbnailsSection.settingsCropThumbnails.isChecked = config.cropThumbnails
+        thumbnailsSection.settingsCropThumbnailsHolder.setOnClickListener {
+            thumbnailsSection.settingsCropThumbnails.toggle()
+            config.cropThumbnails = thumbnailsSection.settingsCropThumbnails.isChecked
         }
     }
 
     private fun setupAnimateGifs() {
-        binding.settingsAnimateGifs.isChecked = config.animateGifs
-        binding.settingsAnimateGifsHolder.setOnClickListener {
-            binding.settingsAnimateGifs.toggle()
-            config.animateGifs = binding.settingsAnimateGifs.isChecked
+        thumbnailsSection.settingsAnimateGifs.isChecked = config.animateGifs
+        thumbnailsSection.settingsAnimateGifsHolder.setOnClickListener {
+            thumbnailsSection.settingsAnimateGifs.toggle()
+            config.animateGifs = thumbnailsSection.settingsAnimateGifs.isChecked
         }
     }
 
     private fun setupDarkBackground() {
-        binding.settingsBlackBackground.isChecked = config.blackBackground
-        binding.settingsBlackBackgroundHolder.setOnClickListener {
-            binding.settingsBlackBackground.toggle()
-            config.blackBackground = binding.settingsBlackBackground.isChecked
+        fullscreenSection.settingsBlackBackground.isChecked = config.blackBackground
+        fullscreenSection.settingsBlackBackgroundHolder.setOnClickListener {
+            fullscreenSection.settingsBlackBackground.toggle()
+            config.blackBackground = fullscreenSection.settingsBlackBackground.isChecked
         }
     }
 
     private fun setupScrollHorizontally() {
-        binding.settingsScrollHorizontally.isChecked = config.scrollHorizontally
-        binding.settingsScrollHorizontallyHolder.setOnClickListener {
-            binding.settingsScrollHorizontally.toggle()
-            config.scrollHorizontally = binding.settingsScrollHorizontally.isChecked
+        scrollingSection.settingsScrollHorizontally.isChecked = config.scrollHorizontally
+        scrollingSection.settingsScrollHorizontallyHolder.setOnClickListener {
+            scrollingSection.settingsScrollHorizontally.toggle()
+            config.scrollHorizontally = scrollingSection.settingsScrollHorizontally.isChecked
 
             if (config.scrollHorizontally) {
                 config.enablePullToRefresh = false
-                binding.settingsEnablePullToRefresh.isChecked = false
+                scrollingSection.settingsEnablePullToRefresh.isChecked = false
             }
         }
     }
 
     private fun setupHideSystemUI() {
-        binding.settingsHideSystemUi.isChecked = config.hideSystemUI
-        binding.settingsHideSystemUiHolder.setOnClickListener {
-            binding.settingsHideSystemUi.toggle()
-            config.hideSystemUI = binding.settingsHideSystemUi.isChecked
+        fullscreenSection.settingsHideSystemUi.isChecked = config.hideSystemUI
+        fullscreenSection.settingsHideSystemUiHolder.setOnClickListener {
+            fullscreenSection.settingsHideSystemUi.toggle()
+            config.hideSystemUI = fullscreenSection.settingsHideSystemUi.isChecked
         }
     }
 
     private fun setupHiddenItemPasswordProtection() {
-        binding.settingsHiddenItemPasswordProtectionHolder.beGoneIf(isRPlus() && !isExternalStorageManager())
-        binding.settingsHiddenItemPasswordProtection.isChecked = config.isHiddenPasswordProtectionOn
-        binding.settingsHiddenItemPasswordProtectionHolder.setOnClickListener {
+        securitySection.settingsHiddenItemPasswordProtectionHolder.beGoneIf(isRPlus() && !isExternalStorageManager())
+        securitySection.settingsHiddenItemPasswordProtection.isChecked = config.isHiddenPasswordProtectionOn
+        securitySection.settingsHiddenItemPasswordProtectionHolder.setOnClickListener {
             val tabToShow = if (config.isHiddenPasswordProtectionOn) config.hiddenProtectionType else SHOW_ALL_TABS
             SecurityDialog(this, config.hiddenPasswordHash, tabToShow) { hash, type, success ->
                 if (success) {
                     val hasPasswordProtection = config.isHiddenPasswordProtectionOn
-                    binding.settingsHiddenItemPasswordProtection.isChecked = !hasPasswordProtection
+                    securitySection.settingsHiddenItemPasswordProtection.isChecked = !hasPasswordProtection
                     config.isHiddenPasswordProtectionOn = !hasPasswordProtection
                     config.hiddenPasswordHash = if (hasPasswordProtection) "" else hash
                     config.hiddenProtectionType = type
@@ -412,14 +591,16 @@ class SettingsActivity : SimpleActivity() {
     }
 
     private fun setupExcludedItemPasswordProtection() {
-        binding.settingsExcludedItemPasswordProtectionHolder.beGoneIf(binding.settingsHiddenItemPasswordProtectionHolder.isVisible())
-        binding.settingsExcludedItemPasswordProtection.isChecked = config.isExcludedPasswordProtectionOn
-        binding.settingsExcludedItemPasswordProtectionHolder.setOnClickListener {
+        securitySection.settingsExcludedItemPasswordProtectionHolder.beGoneIf(
+            securitySection.settingsHiddenItemPasswordProtectionHolder.isVisible()
+        )
+        securitySection.settingsExcludedItemPasswordProtection.isChecked = config.isExcludedPasswordProtectionOn
+        securitySection.settingsExcludedItemPasswordProtectionHolder.setOnClickListener {
             val tabToShow = if (config.isExcludedPasswordProtectionOn) config.excludedProtectionType else SHOW_ALL_TABS
             SecurityDialog(this, config.excludedPasswordHash, tabToShow) { hash, type, success ->
                 if (success) {
                     val hasPasswordProtection = config.isExcludedPasswordProtectionOn
-                    binding.settingsExcludedItemPasswordProtection.isChecked = !hasPasswordProtection
+                    securitySection.settingsExcludedItemPasswordProtection.isChecked = !hasPasswordProtection
                     config.isExcludedPasswordProtectionOn = !hasPasswordProtection
                     config.excludedPasswordHash = if (hasPasswordProtection) "" else hash
                     config.excludedProtectionType = type
@@ -435,13 +616,13 @@ class SettingsActivity : SimpleActivity() {
     }
 
     private fun setupAppPasswordProtection() {
-        binding.settingsAppPasswordProtection.isChecked = config.isAppPasswordProtectionOn
-        binding.settingsAppPasswordProtectionHolder.setOnClickListener {
+        securitySection.settingsAppPasswordProtection.isChecked = config.isAppPasswordProtectionOn
+        securitySection.settingsAppPasswordProtectionHolder.setOnClickListener {
             val tabToShow = if (config.isAppPasswordProtectionOn) config.appProtectionType else SHOW_ALL_TABS
             SecurityDialog(this, config.appPasswordHash, tabToShow) { hash, type, success ->
                 if (success) {
                     val hasPasswordProtection = config.isAppPasswordProtectionOn
-                    binding.settingsAppPasswordProtection.isChecked = !hasPasswordProtection
+                    securitySection.settingsAppPasswordProtection.isChecked = !hasPasswordProtection
                     config.isAppPasswordProtectionOn = !hasPasswordProtection
                     config.appPasswordHash = if (hasPasswordProtection) "" else hash
                     config.appProtectionType = type
@@ -457,13 +638,13 @@ class SettingsActivity : SimpleActivity() {
     }
 
     private fun setupFileDeletionPasswordProtection() {
-        binding.settingsFileDeletionPasswordProtection.isChecked = config.isDeletePasswordProtectionOn
-        binding.settingsFileDeletionPasswordProtectionHolder.setOnClickListener {
+        securitySection.settingsFileDeletionPasswordProtection.isChecked = config.isDeletePasswordProtectionOn
+        securitySection.settingsFileDeletionPasswordProtectionHolder.setOnClickListener {
             val tabToShow = if (config.isDeletePasswordProtectionOn) config.deleteProtectionType else SHOW_ALL_TABS
             SecurityDialog(this, config.deletePasswordHash, tabToShow) { hash, type, success ->
                 if (success) {
                     val hasPasswordProtection = config.isDeletePasswordProtectionOn
-                    binding.settingsFileDeletionPasswordProtection.isChecked = !hasPasswordProtection
+                    securitySection.settingsFileDeletionPasswordProtection.isChecked = !hasPasswordProtection
                     config.isDeletePasswordProtectionOn = !hasPasswordProtection
                     config.deletePasswordHash = if (hasPasswordProtection) "" else hash
                     config.deleteProtectionType = type
@@ -479,73 +660,73 @@ class SettingsActivity : SimpleActivity() {
     }
 
     private fun setupDeleteEmptyFolders() {
-        binding.settingsDeleteEmptyFolders.isChecked = config.deleteEmptyFolders
-        binding.settingsDeleteEmptyFoldersHolder.setOnClickListener {
-            binding.settingsDeleteEmptyFolders.toggle()
-            config.deleteEmptyFolders = binding.settingsDeleteEmptyFolders.isChecked
+        fileOperationsSection.settingsDeleteEmptyFolders.isChecked = config.deleteEmptyFolders
+        fileOperationsSection.settingsDeleteEmptyFoldersHolder.setOnClickListener {
+            fileOperationsSection.settingsDeleteEmptyFolders.toggle()
+            config.deleteEmptyFolders = fileOperationsSection.settingsDeleteEmptyFolders.isChecked
         }
     }
 
     private fun setupKeepScreenOn() {
-        binding.settingsKeepScreenOnFullscreenPhotos.isChecked = config.keepScreenOn
-        binding.settingsKeepScreenOnFullscreenPhotosHolder.setOnClickListener {
-            binding.settingsKeepScreenOnFullscreenPhotos.toggle()
-            config.keepScreenOn = binding.settingsKeepScreenOnFullscreenPhotos.isChecked
+        fullscreenSection.settingsKeepScreenOnFullscreenPhotos.isChecked = config.keepScreenOn
+        fullscreenSection.settingsKeepScreenOnFullscreenPhotosHolder.setOnClickListener {
+            fullscreenSection.settingsKeepScreenOnFullscreenPhotos.toggle()
+            config.keepScreenOn = fullscreenSection.settingsKeepScreenOnFullscreenPhotos.isChecked
         }
     }
 
     private fun setupAllowPhotoGestures() {
-        binding.settingsAllowPhotoGestures.isChecked = config.allowPhotoGestures
-        binding.settingsAllowPhotoGesturesHolder.setOnClickListener {
-            binding.settingsAllowPhotoGestures.toggle()
-            config.allowPhotoGestures = binding.settingsAllowPhotoGestures.isChecked
+        fullscreenSection.settingsAllowPhotoGestures.isChecked = config.allowPhotoGestures
+        fullscreenSection.settingsAllowPhotoGesturesHolder.setOnClickListener {
+            fullscreenSection.settingsAllowPhotoGestures.toggle()
+            config.allowPhotoGestures = fullscreenSection.settingsAllowPhotoGestures.isChecked
         }
     }
 
     private fun setupAllowVideoGestures() {
-        binding.settingsAllowVideoGestures.isChecked = config.allowVideoGestures
-        binding.settingsAllowVideoGesturesHolder.setOnClickListener {
-            binding.settingsAllowVideoGestures.toggle()
-            config.allowVideoGestures = binding.settingsAllowVideoGestures.isChecked
+        videosSection.settingsAllowVideoGestures.isChecked = config.allowVideoGestures
+        videosSection.settingsAllowVideoGesturesHolder.setOnClickListener {
+            videosSection.settingsAllowVideoGestures.toggle()
+            config.allowVideoGestures = videosSection.settingsAllowVideoGestures.isChecked
         }
     }
 
     private fun setupAllowDownGesture() {
-        binding.settingsAllowDownGesture.isChecked = config.allowDownGesture
-        binding.settingsAllowDownGestureHolder.setOnClickListener {
-            binding.settingsAllowDownGesture.toggle()
-            config.allowDownGesture = binding.settingsAllowDownGesture.isChecked
+        fullscreenSection.settingsAllowDownGesture.isChecked = config.allowDownGesture
+        fullscreenSection.settingsAllowDownGestureHolder.setOnClickListener {
+            fullscreenSection.settingsAllowDownGesture.toggle()
+            config.allowDownGesture = fullscreenSection.settingsAllowDownGesture.isChecked
         }
     }
 
     private fun setupAllowRotatingWithGestures() {
-        binding.settingsAllowRotatingWithGestures.isChecked = config.allowRotatingWithGestures
-        binding.settingsAllowRotatingWithGesturesHolder.setOnClickListener {
-            binding.settingsAllowRotatingWithGestures.toggle()
-            config.allowRotatingWithGestures = binding.settingsAllowRotatingWithGestures.isChecked
+        deepZoomSection.settingsAllowRotatingWithGestures.isChecked = config.allowRotatingWithGestures
+        deepZoomSection.settingsAllowRotatingWithGesturesHolder.setOnClickListener {
+            deepZoomSection.settingsAllowRotatingWithGestures.toggle()
+            config.allowRotatingWithGestures = deepZoomSection.settingsAllowRotatingWithGestures.isChecked
         }
     }
 
     private fun setupShowNotch() {
-        binding.settingsShowNotchHolder.beVisibleIf(isPiePlus())
-        binding.settingsShowNotch.isChecked = config.showNotch
-        binding.settingsShowNotchHolder.setOnClickListener {
-            binding.settingsShowNotch.toggle()
-            config.showNotch = binding.settingsShowNotch.isChecked
+        fullscreenSection.settingsShowNotchHolder.beVisibleIf(isPiePlus())
+        fullscreenSection.settingsShowNotch.isChecked = config.showNotch
+        fullscreenSection.settingsShowNotchHolder.setOnClickListener {
+            fullscreenSection.settingsShowNotch.toggle()
+            config.showNotch = fullscreenSection.settingsShowNotch.isChecked
         }
     }
 
     private fun setupFileThumbnailStyle() {
-        binding.settingsFileThumbnailStyleHolder.setOnClickListener {
+        thumbnailsSection.settingsFileThumbnailStyleHolder.setOnClickListener {
             ChangeFileThumbnailStyleDialog(this)
         }
     }
 
     private fun setupFolderThumbnailStyle() {
-        binding.settingsFolderThumbnailStyle.text = getFolderStyleText()
-        binding.settingsFolderThumbnailStyleHolder.setOnClickListener {
+        thumbnailsSection.settingsFolderThumbnailStyle.text = getFolderStyleText()
+        thumbnailsSection.settingsFolderThumbnailStyleHolder.setOnClickListener {
             ChangeFolderThumbnailStyleDialog(this) {
-                binding.settingsFolderThumbnailStyle.text = getFolderStyleText()
+                thumbnailsSection.settingsFolderThumbnailStyle.text = getFolderStyleText()
             }
         }
     }
@@ -558,107 +739,107 @@ class SettingsActivity : SimpleActivity() {
     )
 
     private fun setupKeepLastModified() {
-        binding.settingsKeepLastModified.isChecked = config.keepLastModified
-        binding.settingsKeepLastModifiedHolder.setOnClickListener {
+        fileOperationsSection.settingsKeepLastModified.isChecked = config.keepLastModified
+        fileOperationsSection.settingsKeepLastModifiedHolder.setOnClickListener {
             handleMediaManagementPrompt {
-                binding.settingsKeepLastModified.toggle()
-                config.keepLastModified = binding.settingsKeepLastModified.isChecked
+                fileOperationsSection.settingsKeepLastModified.toggle()
+                config.keepLastModified = fileOperationsSection.settingsKeepLastModified.isChecked
             }
         }
     }
 
     private fun setupEnablePullToRefresh() {
-        binding.settingsEnablePullToRefresh.isChecked = config.enablePullToRefresh
-        binding.settingsEnablePullToRefreshHolder.setOnClickListener {
-            binding.settingsEnablePullToRefresh.toggle()
-            config.enablePullToRefresh = binding.settingsEnablePullToRefresh.isChecked
+        scrollingSection.settingsEnablePullToRefresh.isChecked = config.enablePullToRefresh
+        scrollingSection.settingsEnablePullToRefreshHolder.setOnClickListener {
+            scrollingSection.settingsEnablePullToRefresh.toggle()
+            config.enablePullToRefresh = scrollingSection.settingsEnablePullToRefresh.isChecked
         }
     }
 
     private fun setupAllowZoomingImages() {
-        binding.settingsAllowZoomingImages.isChecked = config.allowZoomingImages
+        deepZoomSection.settingsAllowZoomingImages.isChecked = config.allowZoomingImages
         updateDeepZoomToggleButtons()
-        binding.settingsAllowZoomingImagesHolder.setOnClickListener {
-            binding.settingsAllowZoomingImages.toggle()
-            config.allowZoomingImages = binding.settingsAllowZoomingImages.isChecked
+        deepZoomSection.settingsAllowZoomingImagesHolder.setOnClickListener {
+            deepZoomSection.settingsAllowZoomingImages.toggle()
+            config.allowZoomingImages = deepZoomSection.settingsAllowZoomingImages.isChecked
             updateDeepZoomToggleButtons()
         }
     }
 
     private fun updateDeepZoomToggleButtons() {
-        binding.settingsAllowRotatingWithGesturesHolder.beVisibleIf(config.allowZoomingImages)
-        binding.settingsShowHighestQualityHolder.beVisibleIf(config.allowZoomingImages)
-        binding.settingsAllowOneToOneZoomHolder.beVisibleIf(config.allowZoomingImages)
+        deepZoomSection.settingsAllowRotatingWithGesturesHolder.beVisibleIf(config.allowZoomingImages)
+        deepZoomSection.settingsShowHighestQualityHolder.beVisibleIf(config.allowZoomingImages)
+        deepZoomSection.settingsAllowOneToOneZoomHolder.beVisibleIf(config.allowZoomingImages)
     }
 
     private fun setupShowHighestQuality() {
-        binding.settingsShowHighestQuality.isChecked = config.showHighestQuality
-        binding.settingsShowHighestQualityHolder.setOnClickListener {
-            binding.settingsShowHighestQuality.toggle()
-            config.showHighestQuality = binding.settingsShowHighestQuality.isChecked
+        deepZoomSection.settingsShowHighestQuality.isChecked = config.showHighestQuality
+        deepZoomSection.settingsShowHighestQualityHolder.setOnClickListener {
+            deepZoomSection.settingsShowHighestQuality.toggle()
+            config.showHighestQuality = deepZoomSection.settingsShowHighestQuality.isChecked
         }
     }
 
     private fun setupAllowOneToOneZoom() {
-        binding.settingsAllowOneToOneZoom.isChecked = config.allowOneToOneZoom
-        binding.settingsAllowOneToOneZoomHolder.setOnClickListener {
-            binding.settingsAllowOneToOneZoom.toggle()
-            config.allowOneToOneZoom = binding.settingsAllowOneToOneZoom.isChecked
+        deepZoomSection.settingsAllowOneToOneZoom.isChecked = config.allowOneToOneZoom
+        deepZoomSection.settingsAllowOneToOneZoomHolder.setOnClickListener {
+            deepZoomSection.settingsAllowOneToOneZoom.toggle()
+            config.allowOneToOneZoom = deepZoomSection.settingsAllowOneToOneZoom.isChecked
         }
     }
 
     private fun setupAllowInstantChange() {
-        binding.settingsAllowInstantChange.isChecked = config.allowInstantChange
-        binding.settingsAllowInstantChangeHolder.setOnClickListener {
-            binding.settingsAllowInstantChange.toggle()
-            config.allowInstantChange = binding.settingsAllowInstantChange.isChecked
+        fullscreenSection.settingsAllowInstantChange.isChecked = config.allowInstantChange
+        fullscreenSection.settingsAllowInstantChangeHolder.setOnClickListener {
+            fullscreenSection.settingsAllowInstantChange.toggle()
+            config.allowInstantChange = fullscreenSection.settingsAllowInstantChange.isChecked
         }
     }
 
     private fun setupShowExtendedDetails() {
-        binding.settingsShowExtendedDetails.isChecked = config.showExtendedDetails
+        extendedDetailsSection.settingsShowExtendedDetails.isChecked = config.showExtendedDetails
         updateExtendedDetailsButtons()
-        binding.settingsShowExtendedDetailsHolder.setOnClickListener {
-            binding.settingsShowExtendedDetails.toggle()
-            config.showExtendedDetails = binding.settingsShowExtendedDetails.isChecked
+        extendedDetailsSection.settingsShowExtendedDetailsHolder.setOnClickListener {
+            extendedDetailsSection.settingsShowExtendedDetails.toggle()
+            config.showExtendedDetails = extendedDetailsSection.settingsShowExtendedDetails.isChecked
             updateExtendedDetailsButtons()
         }
     }
 
     private fun setupHideExtendedDetails() {
-        binding.settingsHideExtendedDetails.isChecked = config.hideExtendedDetails
-        binding.settingsHideExtendedDetailsHolder.setOnClickListener {
-            binding.settingsHideExtendedDetails.toggle()
-            config.hideExtendedDetails = binding.settingsHideExtendedDetails.isChecked
+        extendedDetailsSection.settingsHideExtendedDetails.isChecked = config.hideExtendedDetails
+        extendedDetailsSection.settingsHideExtendedDetailsHolder.setOnClickListener {
+            extendedDetailsSection.settingsHideExtendedDetails.toggle()
+            config.hideExtendedDetails = extendedDetailsSection.settingsHideExtendedDetails.isChecked
         }
     }
 
     private fun setupManageExtendedDetails() {
-        binding.settingsManageExtendedDetailsHolder.setOnClickListener {
+        extendedDetailsSection.settingsManageExtendedDetailsHolder.setOnClickListener {
             ManageExtendedDetailsDialog(this) {
                 if (config.extendedDetails == 0) {
-                    binding.settingsShowExtendedDetailsHolder.callOnClick()
+                    extendedDetailsSection.settingsShowExtendedDetailsHolder.callOnClick()
                 }
             }
         }
     }
 
     private fun updateExtendedDetailsButtons() {
-        binding.settingsManageExtendedDetailsHolder.beVisibleIf(config.showExtendedDetails)
-        binding.settingsHideExtendedDetailsHolder.beVisibleIf(config.showExtendedDetails)
+        extendedDetailsSection.settingsManageExtendedDetailsHolder.beVisibleIf(config.showExtendedDetails)
+        extendedDetailsSection.settingsHideExtendedDetailsHolder.beVisibleIf(config.showExtendedDetails)
     }
 
     private fun setupSkipDeleteConfirmation() {
-        binding.settingsSkipDeleteConfirmation.isChecked = config.skipDeleteConfirmation
-        binding.settingsSkipDeleteConfirmationHolder.setOnClickListener {
-            binding.settingsSkipDeleteConfirmation.toggle()
-            config.skipDeleteConfirmation = binding.settingsSkipDeleteConfirmation.isChecked
+        fileOperationsSection.settingsSkipDeleteConfirmation.isChecked = config.skipDeleteConfirmation
+        fileOperationsSection.settingsSkipDeleteConfirmationHolder.setOnClickListener {
+            fileOperationsSection.settingsSkipDeleteConfirmation.toggle()
+            config.skipDeleteConfirmation = fileOperationsSection.settingsSkipDeleteConfirmation.isChecked
         }
     }
 
     private fun setupScreenRotation() {
-        binding.settingsScreenRotation.text = getScreenRotationText()
-        binding.settingsScreenRotationHolder.setOnClickListener {
+        fullscreenSection.settingsScreenRotation.text = getScreenRotationText()
+        fullscreenSection.settingsScreenRotationHolder.setOnClickListener {
             val items = arrayListOf(
                 RadioItem(ROTATE_BY_SYSTEM_SETTING, getString(R.string.screen_rotation_system_setting)),
                 RadioItem(ROTATE_BY_DEVICE_ROTATION, getString(R.string.screen_rotation_device_rotation)),
@@ -667,7 +848,7 @@ class SettingsActivity : SimpleActivity() {
 
             RadioGroupDialog(this@SettingsActivity, items, config.screenRotation) {
                 config.screenRotation = it as Int
-                binding.settingsScreenRotation.text = getScreenRotationText()
+                fullscreenSection.settingsScreenRotation.text = getScreenRotationText()
             }
         }
     }
@@ -681,20 +862,20 @@ class SettingsActivity : SimpleActivity() {
     )
 
     private fun setupBottomActions() {
-        binding.settingsBottomActionsCheckbox.isChecked = config.bottomActions
-        binding.settingsManageBottomActionsHolder.beVisibleIf(config.bottomActions)
-        binding.settingsBottomActionsCheckboxHolder.setOnClickListener {
-            binding.settingsBottomActionsCheckbox.toggle()
-            config.bottomActions = binding.settingsBottomActionsCheckbox.isChecked
-            binding.settingsManageBottomActionsHolder.beVisibleIf(config.bottomActions)
+        bottomActionsSection.settingsBottomActionsCheckbox.isChecked = config.bottomActions
+        bottomActionsSection.settingsManageBottomActionsHolder.beVisibleIf(config.bottomActions)
+        bottomActionsSection.settingsBottomActionsCheckboxHolder.setOnClickListener {
+            bottomActionsSection.settingsBottomActionsCheckbox.toggle()
+            config.bottomActions = bottomActionsSection.settingsBottomActionsCheckbox.isChecked
+            bottomActionsSection.settingsManageBottomActionsHolder.beVisibleIf(config.bottomActions)
         }
     }
 
     private fun setupManageBottomActions() {
-        binding.settingsManageBottomActionsHolder.setOnClickListener {
+        bottomActionsSection.settingsManageBottomActionsHolder.setOnClickListener {
             ManageBottomActionsDialog(this) {
                 if (config.visibleBottomActions == 0) {
-                    binding.settingsBottomActionsCheckboxHolder.callOnClick()
+                    bottomActionsSection.settingsBottomActionsCheckboxHolder.callOnClick()
                     config.bottomActions = false
                     config.visibleBottomActions = DEFAULT_BOTTOM_ACTIONS
                 }
@@ -704,28 +885,45 @@ class SettingsActivity : SimpleActivity() {
 
     private fun setupUseRecycleBin() {
         updateRecycleBinButtons()
-        binding.settingsUseRecycleBin.isChecked = config.useRecycleBin
-        binding.settingsUseRecycleBinHolder.setOnClickListener {
-            binding.settingsUseRecycleBin.toggle()
-            config.useRecycleBin = binding.settingsUseRecycleBin.isChecked
+        recycleBinSection.settingsUseRecycleBin.isChecked = config.useRecycleBin
+        recycleBinSection.settingsUseRecycleBinHolder.setOnClickListener {
+            recycleBinSection.settingsUseRecycleBin.toggle()
+            config.useRecycleBin = recycleBinSection.settingsUseRecycleBin.isChecked
             updateRecycleBinButtons()
+            updateRecycleBinCleanup()
+        }
+    }
+
+    private fun setupAutoCleanRecycleBin() {
+        recycleBinSection.settingsAutoCleanRecycleBin.isChecked = config.autoCleanRecycleBin
+        recycleBinSection.settingsAutoCleanRecycleBinHolder.setOnClickListener {
+            recycleBinSection.settingsAutoCleanRecycleBin.toggle()
+            config.autoCleanRecycleBin = recycleBinSection.settingsAutoCleanRecycleBin.isChecked
+            updateRecycleBinCleanup()
+        }
+    }
+
+    private fun updateRecycleBinCleanup() {
+        val context = applicationContext
+        GalleryDispatchers.appScope.launch(GalleryDispatchers.batchFiles) {
+            RecycleBinCleanupWorker.updateSchedule(context)
         }
     }
 
     private fun setupShowRecycleBin() {
-        binding.settingsShowRecycleBin.isChecked = config.showRecycleBinAtFolders
-        binding.settingsShowRecycleBinHolder.setOnClickListener {
-            binding.settingsShowRecycleBin.toggle()
-            config.showRecycleBinAtFolders = binding.settingsShowRecycleBin.isChecked
+        recycleBinSection.settingsShowRecycleBin.isChecked = config.showRecycleBinAtFolders
+        recycleBinSection.settingsShowRecycleBinHolder.setOnClickListener {
+            recycleBinSection.settingsShowRecycleBin.toggle()
+            config.showRecycleBinAtFolders = recycleBinSection.settingsShowRecycleBin.isChecked
             updateRecycleBinButtons()
         }
     }
 
     private fun setupShowRecycleBinLast() {
-        binding.settingsShowRecycleBinLast.isChecked = config.showRecycleBinLast
-        binding.settingsShowRecycleBinLastHolder.setOnClickListener {
-            binding.settingsShowRecycleBinLast.toggle()
-            config.showRecycleBinLast = binding.settingsShowRecycleBinLast.isChecked
+        recycleBinSection.settingsShowRecycleBinLast.isChecked = config.showRecycleBinLast
+        recycleBinSection.settingsShowRecycleBinLastHolder.setOnClickListener {
+            recycleBinSection.settingsShowRecycleBinLast.toggle()
+            config.showRecycleBinLast = recycleBinSection.settingsShowRecycleBinLast.isChecked
             if (config.showRecycleBinLast) {
                 config.removePinnedFolders(setOf(RECYCLE_BIN))
             }
@@ -733,9 +931,12 @@ class SettingsActivity : SimpleActivity() {
     }
 
     private fun updateRecycleBinButtons() {
-        binding.settingsShowRecycleBinLastHolder.beVisibleIf(config.useRecycleBin && config.showRecycleBinAtFolders)
-        binding.settingsEmptyRecycleBinHolder.beVisibleIf(config.useRecycleBin)
-        binding.settingsShowRecycleBinHolder.beVisibleIf(config.useRecycleBin)
+        recycleBinSection.settingsShowRecycleBinLastHolder.beVisibleIf(
+            config.useRecycleBin && config.showRecycleBinAtFolders
+        )
+        recycleBinSection.settingsEmptyRecycleBinHolder.beVisibleIf(config.useRecycleBin)
+        recycleBinSection.settingsShowRecycleBinHolder.beVisibleIf(config.useRecycleBin)
+        recycleBinSection.settingsAutoCleanRecycleBinHolder.beVisibleIf(config.useRecycleBin)
     }
 
     private fun setupEmptyRecycleBin() {
@@ -754,18 +955,18 @@ class SettingsActivity : SimpleActivity() {
             }
 
             runOnUiThread {
-                binding.settingsEmptyRecycleBinSize.text = mRecycleBinContentSize.formatSize()
+                recycleBinSection.settingsEmptyRecycleBinSize.text = mRecycleBinContentSize.formatSize()
             }
         }
 
-        binding.settingsEmptyRecycleBinHolder.setOnClickListener {
+        recycleBinSection.settingsEmptyRecycleBinHolder.setOnClickListener {
             if (mRecycleBinContentSize == 0L) {
                 toast(org.fossify.commons.R.string.recycle_bin_empty)
             } else {
                 showRecycleBinEmptyingDialog {
                     emptyTheRecycleBin()
                     mRecycleBinContentSize = 0L
-                    binding.settingsEmptyRecycleBinSize.text = 0L.formatSize()
+                    recycleBinSection.settingsEmptyRecycleBinSize.text = 0L.formatSize()
                 }
             }
         }
@@ -775,22 +976,23 @@ class SettingsActivity : SimpleActivity() {
         ensureBackgroundThread {
             val size = cacheDir.getProperSize(true).formatSize()
             runOnUiThread {
-                binding.settingsClearCacheSize.text = size
+                migratingSection.settingsClearCacheSize.text = size
             }
         }
 
-        binding.settingsClearCacheHolder.setOnClickListener {
+        migratingSection.settingsClearCacheHolder.setOnClickListener {
             ensureBackgroundThread {
                 cacheDir.deleteRecursively()
+                val size = cacheDir.getProperSize(true).formatSize()
                 runOnUiThread {
-                    binding.settingsClearCacheSize.text = cacheDir.getProperSize(true).formatSize()
+                    migratingSection.settingsClearCacheSize.text = size
                 }
             }
         }
     }
 
     private fun setupExportFavorites() {
-        binding.settingsExportFavoritesHolder.setOnClickListener {
+        migratingSection.settingsExportFavoritesHolder.setOnClickListener {
             if (isQPlus()) {
                 ExportFavoritesDialog(this, getExportFavoritesFilename(), true) { path, filename ->
                     Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
@@ -850,7 +1052,7 @@ class SettingsActivity : SimpleActivity() {
     }
 
     private fun setupImportFavorites() {
-        binding.settingsImportFavoritesHolder.setOnClickListener {
+        migratingSection.settingsImportFavoritesHolder.setOnClickListener {
             if (isQPlus()) {
                 Intent(Intent.ACTION_GET_CONTENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
@@ -899,7 +1101,7 @@ class SettingsActivity : SimpleActivity() {
     }
 
     private fun setupExportSettings() {
-        binding.settingsExportHolder.setOnClickListener {
+        migratingSection.settingsExportHolder.setOnClickListener {
             val configItems = LinkedHashMap<String, Any>().apply {
                 put(TEXT_COLOR, config.textColor)
                 put(BACKGROUND_COLOR, config.backgroundColor)
@@ -952,6 +1154,7 @@ class SettingsActivity : SimpleActivity() {
                 put(BOTTOM_ACTIONS, config.bottomActions)
                 put(VISIBLE_BOTTOM_ACTIONS, config.visibleBottomActions)
                 put(USE_RECYCLE_BIN, config.useRecycleBin)
+                put(AUTO_CLEAN_RECYCLE_BIN, config.autoCleanRecycleBin)
                 put(SHOW_RECYCLE_BIN_AT_FOLDERS, config.showRecycleBinAtFolders)
                 put(SHOW_RECYCLE_BIN_LAST, config.showRecycleBinLast)
                 put(SORT_ORDER, config.sorting)
@@ -995,7 +1198,7 @@ class SettingsActivity : SimpleActivity() {
     }
 
     private fun setupImportSettings() {
-        binding.settingsImportHolder.setOnClickListener {
+        migratingSection.settingsImportHolder.setOnClickListener {
             if (isQPlus()) {
                 Intent(Intent.ACTION_GET_CONTENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
@@ -1098,6 +1301,7 @@ class SettingsActivity : SimpleActivity() {
                 BOTTOM_ACTIONS -> config.bottomActions = value.toBoolean()
                 VISIBLE_BOTTOM_ACTIONS -> config.visibleBottomActions = value.toInt()
                 USE_RECYCLE_BIN -> config.useRecycleBin = value.toBoolean()
+                AUTO_CLEAN_RECYCLE_BIN -> config.autoCleanRecycleBin = value.toBoolean()
                 SHOW_RECYCLE_BIN_AT_FOLDERS -> config.showRecycleBinAtFolders = value.toBoolean()
                 SHOW_RECYCLE_BIN_LAST -> config.showRecycleBinLast = value.toBoolean()
                 SORT_ORDER -> config.sorting = value.toInt()
@@ -1148,9 +1352,10 @@ class SettingsActivity : SimpleActivity() {
             }
         }
 
+        updateRecycleBinCleanup()
         toast(if (configValues.size > 0) org.fossify.commons.R.string.settings_imported_successfully else org.fossify.commons.R.string.no_entries_for_importing)
         runOnUiThread {
-            setupSettingItems()
+            sectionsAdapter.refreshCreatedSections()
         }
     }
 }

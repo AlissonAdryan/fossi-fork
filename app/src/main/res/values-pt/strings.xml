@@ -167,6 +167,26 @@
     <string name="deep_zoomable_images">Ampliação de imagens</string>
     <string name="show_highest_quality">Mostrar fotos com a melhor qualidade possível</string>
     <string name="show_recycle_bin_last">Mostrar reciclagem como o último item do ecrã principal</string>
+    <string name="auto_clean_recycle_bin">Eliminar itens automaticamente após 30 dias</string>
+
+    <!-- Duplicates -->
+    <string name="find_duplicates">Localizar duplicados</string>
+    <string name="searching_duplicates">A procurar duplicados… %1$d / %2$d</string>
+    <string name="stop_searching">Parar pesquisa</string>
+    <string name="search_again">Pesquisar novamente</string>
+    <string name="no_duplicates_found">Nenhum ficheiro duplicado encontrado</string>
+    <string name="select_copies">Selecionar cópias</string>
+    <string name="clear_selection">Limpar seleção</string>
+    <string name="delete_selected_copies">Eliminar %1$d (%2$s)</string>
+    <string name="duplicate_group_info">%1$s • %2$s cada • %3$s a libertar</string>
+    <string name="one_copy_has_to_be_kept">É necessário manter pelo menos uma cópia</string>
+    <string name="changed_duplicates_skipped">Alguns ficheiros foram alterados entretanto e não foram eliminados</string>
+    <plurals name="duplicates_summary">
+        <item quantity="one">%1$d cópia, %2$s a libertar</item>
+        <item quantity="many">%1$d cópias, %2$s a libertar</item>
+        <item quantity="other">%1$d cópias, %2$s a libertar</item>
+    </plurals>
+
     <string name="allow_down_gesture">Sair de ecrã completo com um gesto para baixo</string>
     <string name="allow_one_to_one_zoom">Permitir ampliação 1:1 com dois toques</string>
     <string name="open_videos_on_separate_screen">Reproduzir vídeos em ecrã distinto com os toques horizontais</string>

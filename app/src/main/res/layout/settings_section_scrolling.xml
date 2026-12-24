@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical">
+
+    <TextView
+        android:id="@+id/settings_scrolling_label"
+        style="@style/SettingsSectionLabelStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/scrolling" />
+
+    <FrameLayout
+        android:id="@+id/settings_scroll_horizontally_holder"
+        style="@style/SettingsHolderSwitchStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <org.fossify.commons.views.MyMaterialSwitch
+            android:id="@+id/settings_scroll_horizontally"
+            style="@style/SettingsSwitchStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/scroll_thumbnails_horizontally" />
+
+    </FrameLayout>
+
+    <FrameLayout
+        android:id="@+id/settings_enable_pull_to_refresh_holder"
+        style="@style/SettingsHolderSwitchStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <org.fossify.commons.views.MyMaterialSwitch
+            android:id="@+id/settings_enable_pull_to_refresh"
+            style="@style/SettingsSwitchStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/enable_pull_to_refresh" />
+
+    </FrameLayout>
+
+    <include
+        android:id="@+id/settings_scrolling_divider"
+        layout="@layout/divider" />
+
+</LinearLayout>

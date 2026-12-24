@@ -6,4 +6,24 @@
     <string name="svg">SVG</string>
     <string name="package_name">org.fossify.gallery</string>
     <string name="playback_speed_display_text">2x >></string>
+
+    <!-- Names of the filters in the image editor, in the order of GpuColorMatrixFilterPack -->
+    <string-array name="editor_filter_names" translatable="false">
+        <item>Struck</item>
+        <item>Clarendon</item>
+        <item>OldMan</item>
+        <item>Mars</item>
+        <item>Rise</item>
+        <item>April</item>
+        <item>Amazon</item>
+        <item>Starlit</item>
+        <item>Whisper</item>
+        <item>Lime</item>
+        <item>Haan</item>
+        <item>BlueMess</item>
+        <item>Adele</item>
+        <item>Cruz</item>
+        <item>Metropolis</item>
+        <item>Audrey</item>
+    </string-array>
 </resources>

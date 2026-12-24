@@ -165,6 +165,26 @@
     <string name="deep_zoomable_images">Zoom aprofundado para imagens</string>
     <string name="show_highest_quality">Exibir imagens na maior qualidade possível</string>
     <string name="show_recycle_bin_last">Mostrar a lixeira como último item da tela principal</string>
+    <string name="auto_clean_recycle_bin">Excluir itens automaticamente após 30 dias</string>
+
+    <!-- Duplicates -->
+    <string name="find_duplicates">Localizar duplicatas</string>
+    <string name="searching_duplicates">Procurando duplicatas… %1$d / %2$d</string>
+    <string name="stop_searching">Parar busca</string>
+    <string name="search_again">Buscar novamente</string>
+    <string name="no_duplicates_found">Nenhum arquivo duplicado encontrado</string>
+    <string name="select_copies">Selecionar cópias</string>
+    <string name="clear_selection">Limpar seleção</string>
+    <string name="delete_selected_copies">Excluir %1$d (%2$s)</string>
+    <string name="duplicate_group_info">%1$s • %2$s cada • %3$s a liberar</string>
+    <string name="one_copy_has_to_be_kept">Pelo menos uma cópia precisa ser mantida</string>
+    <string name="changed_duplicates_skipped">Alguns arquivos foram alterados nesse meio-tempo e não foram excluídos</string>
+    <plurals name="duplicates_summary">
+        <item quantity="one">%1$d cópia, %2$s a liberar</item>
+        <item quantity="many">%1$d cópias, %2$s a liberar</item>
+        <item quantity="other">%1$d cópias, %2$s a liberar</item>
+    </plurals>
+
     <string name="allow_down_gesture">Habilitar fechar a exibição em tela cheia com um gesto para baixo</string>
     <string name="allow_one_to_one_zoom">Habilitar zoom 1:1 com dois toques duplos</string>
     <string name="open_videos_on_separate_screen">Reproduzir vídeos em uma tela separada com gestos horizontais</string>

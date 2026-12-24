@@ -15,6 +15,7 @@ import android.os.Process
 import android.provider.MediaStore.Files
 import android.provider.MediaStore.Images
 import android.widget.ImageView
+import androidx.annotation.WorkerThread
 import com.bumptech.glide.Glide
 import com.bumptech.glide.RequestManager
 import com.bumptech.glide.load.DataSource
@@ -37,6 +38,8 @@ import org.fossify.commons.extensions.getStringValue
 import org.fossify.commons.extensions.humanizePath
 import org.fossify.commons.extensions.internalStoragePath
 import org.fossify.commons.extensions.isGif
+import org.fossify.commons.extensions.isImageFast
+import org.fossify.commons.extensions.isMediaFile
 import org.fossify.commons.extensions.isPathOnOTG
 import org.fossify.commons.extensions.isPathOnSD
 import org.fossify.commons.extensions.isPortrait
@@ -96,6 +99,7 @@ import org.fossify.gallery.helpers.TYPE_VIDEOS
 import org.fossify.gallery.interfaces.DateTakensDao
 import org.fossify.gallery.interfaces.DirectoryDao
 import org.fossify.gallery.interfaces.FavoritesDao
+import org.fossify.gallery.interfaces.FileHashDao
 import org.fossify.gallery.interfaces.MediumDao
 import org.fossify.gallery.interfaces.WidgetsDao
 import org.fossify.gallery.models.AlbumCover
@@ -130,6 +134,9 @@ val Context.directoryDB: DirectoryDao
 
 val Context.favoritesDB: FavoritesDao
     get() = GalleryDatabase.getInstance(applicationContext).FavoritesDao()
+
+val Context.fileHashesDB: FileHashDao
+    get() = GalleryDatabase.getInstance(applicationContext).FileHashDao()
 
 val Context.dateTakensDB: DateTakensDao
     get() = GalleryDatabase.getInstance(applicationContext).DateTakensDao()
@@ -1052,6 +1059,27 @@ fun Context.getFavoritePaths(): ArrayList<String> {
     } catch (e: Exception) {
         ArrayList()
     }
+}
+
+/** Lists the files directly in [folder] that are not filtered out by the settings. */
+@WorkerThread
+fun Context.getShownMediaFiles(folder: String): List<File> {
+    val filter = config.filterMedia
+    val showHidden = config.shouldShowHidden
+    return File(folder).listFiles().orEmpty().filter {
+        it.absolutePath.isMediaFile() &&
+            (showHidden || !it.name.startsWith('.')) &&
+            it.isTypeShown(filter) &&
+            !it.isDirectory
+    }
+}
+
+private fun File.isTypeShown(filter: Int): Boolean {
+    return (filter and TYPE_IMAGES != 0 && isImageFast()) ||
+        (filter and TYPE_VIDEOS != 0 && isVideoFast()) ||
+        (filter and TYPE_GIFS != 0 && isGif()) ||
+        (filter and TYPE_RAWS != 0 && isRawFast()) ||
+        (filter and TYPE_SVGS != 0 && isSvg())
 }
 
 fun Context.getFavoriteFromPath(path: String): Favorite {

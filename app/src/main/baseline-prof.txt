@@ -1,0 +1,98 @@
+# Compiled ahead of time by ART, the rest of the app starts interpreted.
+# H = hot, S = used at startup, P = used right after startup
+
+# Cold start
+HSPLorg/fossify/gallery/App;->**(**)**
+HSPLorg/fossify/gallery/activities/SplashActivity;->**(**)**
+HSPLorg/fossify/gallery/activities/SimpleActivity;->**(**)**
+HSPLorg/fossify/gallery/activities/MainActivity;->**(**)**
+HSPLorg/fossify/gallery/activities/MainActivity$**;->**(**)**
+HSPLorg/fossify/gallery/helpers/Config;->**(**)**
+HSPLorg/fossify/gallery/helpers/Config$**;->**(**)**
+HSPLorg/fossify/gallery/helpers/DeviceTierProfile;->**(**)**
+HSPLorg/fossify/gallery/helpers/GalleryDispatchers;->**(**)**
+HSPLorg/fossify/gallery/extensions/ContextKt;->**(**)**
+HSPLorg/fossify/gallery/extensions/ContextKt$**;->**(**)**
+HSPLorg/fossify/gallery/extensions/StringKt;->**(**)**
+HSPLorg/fossify/gallery/databinding/ActivityMainBinding;->**(**)**
+HSPLorg/fossify/gallery/databinding/DirectoryItem**;->**(**)**
+Lorg/fossify/gallery/App;
+Lorg/fossify/gallery/activities/SplashActivity;
+Lorg/fossify/gallery/activities/MainActivity;
+Lorg/fossify/gallery/helpers/Config;
+
+# Room
+HSPLorg/fossify/gallery/databases/**;->**(**)**
+HSPLorg/fossify/gallery/interfaces/**;->**(**)**
+HSPLorg/fossify/gallery/models/**;->**(**)**
+HSPLandroidx/room/**;->**(**)**
+HSPLandroidx/sqlite/**;->**(**)**
+Lorg/fossify/gallery/databases/GalleryDatabase;
+Lorg/fossify/gallery/databases/GalleryDatabase_Impl;
+
+# Scanning and synchronizing the media
+SPLorg/fossify/gallery/helpers/MediaSyncEngine;->**(**)**
+SPLorg/fossify/gallery/helpers/MediaSyncEngine$**;->**(**)**
+SPLorg/fossify/gallery/helpers/MediaChangeObserver;->**(**)**
+SPLorg/fossify/gallery/helpers/MediaChangeObserver$**;->**(**)**
+SPLorg/fossify/gallery/helpers/MediaFetcher;->**(**)**
+SPLorg/fossify/gallery/helpers/MediaFetcher$**;->**(**)**
+
+# Thumbnails
+HSPLorg/fossify/gallery/glide/**;->**(**)**
+HSPLorg/fossify/gallery/svg/SvgModule;->**(**)**
+HSPLorg/fossify/gallery/extensions/GlideKt;->**(**)**
+HSPLorg/fossify/gallery/helpers/SignatureNonceStore;->**(**)**
+HSPLorg/fossify/gallery/helpers/RoundedRectOutlineProvider;->**(**)**
+HSPLcom/bumptech/glide/*;->**(**)**
+HSPLcom/bumptech/glide/load/**;->**(**)**
+HSPLcom/bumptech/glide/manager/**;->**(**)**
+HSPLcom/bumptech/glide/request/**;->**(**)**
+HSPLcom/bumptech/glide/util/**;->**(**)**
+
+# Grids
+HSPLorg/fossify/gallery/adapters/DirectoryAdapter;->**(**)**
+HSPLorg/fossify/gallery/adapters/DirectoryAdapter$**;->**(**)**
+HSPLorg/fossify/gallery/adapters/DirectoryItem**;->**(**)**
+HPLorg/fossify/gallery/adapters/MediaAdapter;->**(**)**
+HPLorg/fossify/gallery/adapters/MediaAdapter$**;->**(**)**
+HPLorg/fossify/gallery/adapters/MediaDiffCallback;->**(**)**
+HPLorg/fossify/gallery/adapters/MediaItem**;->**(**)**
+HPLorg/fossify/gallery/activities/MediaActivity;->**(**)**
+HPLorg/fossify/gallery/activities/MediaActivity$**;->**(**)**
+HPLorg/fossify/gallery/helpers/DurationFormatCache;->**(**)**
+HPLorg/fossify/gallery/helpers/FastAlphanumericComparator;->**(**)**
+HPLorg/fossify/gallery/helpers/FastDateBucketer;->**(**)**
+HPLorg/fossify/gallery/helpers/Glide**;->**(**)**
+HPLorg/fossify/gallery/helpers/Grid**;->**(**)**
+HPLorg/fossify/gallery/helpers/MediaPagingQueryBuilder;->**(**)**
+HPLorg/fossify/gallery/helpers/MediaSeparatorMapper;->**(**)**
+HPLorg/fossify/gallery/databinding/ActivityMediaBinding;->**(**)**
+HPLorg/fossify/gallery/databinding/PhotoItem**;->**(**)**
+HPLorg/fossify/gallery/databinding/VideoItem**;->**(**)**
+
+# Search
+PLorg/fossify/gallery/activities/SearchActivity;->**(**)**
+PLorg/fossify/gallery/activities/SearchActivity$**;->**(**)**
+PLorg/fossify/gallery/helpers/MediaSearchQueryBuilder;->**(**)**
+
+# Viewer
+HPLorg/fossify/gallery/activities/BaseViewerActivity;->**(**)**
+HPLorg/fossify/gallery/activities/ViewPagerActivity;->**(**)**
+HPLorg/fossify/gallery/activities/ViewPagerActivity$**;->**(**)**
+HPLorg/fossify/gallery/adapters/MyPagerAdapter;->**(**)**
+HPLorg/fossify/gallery/fragments/ViewPagerFragment;->**(**)**
+HPLorg/fossify/gallery/fragments/PhotoFragment;->**(**)**
+HPLorg/fossify/gallery/fragments/PhotoFragment$**;->**(**)**
+HPLorg/fossify/gallery/fragments/VideoFragment;->**(**)**
+HPLorg/fossify/gallery/fragments/VideoFragment$**;->**(**)**
+HPLorg/fossify/gallery/helpers/ColorModeHelper;->**(**)**
+HPLorg/fossify/gallery/helpers/LazyViewStub;->**(**)**
+HPLorg/fossify/gallery/helpers/MyGlideImageDecoder;->**(**)**
+HPLorg/fossify/gallery/helpers/PicassoRegionDecoder;->**(**)**
+HPLorg/fossify/gallery/helpers/SharedExoPlayerHolder;->**(**)**
+HPLorg/fossify/gallery/views/InstantItemSwitch;->**(**)**
+HPLorg/fossify/gallery/views/MediaSideScroll;->**(**)**
+HPLorg/fossify/gallery/databinding/PagerPhoto**;->**(**)**
+HPLcom/davemorrissey/labs/subscaleview/**;->**(**)**
+HPLcom/alexvasilkov/gestures/**;->**(**)**

@@ -11,6 +11,7 @@ import android.provider.MediaStore.Video
 import android.view.ViewGroup
 import android.widget.RelativeLayout
 import android.widget.Toast
+import androidx.annotation.WorkerThread
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.RecyclerView
 import org.fossify.commons.dialogs.CreateNewFolderDialog
@@ -43,23 +44,16 @@ import org.fossify.commons.extensions.hasPermission
 import org.fossify.commons.extensions.hideKeyboard
 import org.fossify.commons.extensions.internalStoragePath
 import org.fossify.commons.extensions.isExternalStorageManager
-import org.fossify.commons.extensions.isGif
 import org.fossify.commons.extensions.isGone
-import org.fossify.commons.extensions.isImageFast
 import org.fossify.commons.extensions.isMediaFile
 import org.fossify.commons.extensions.isPathOnOTG
-import org.fossify.commons.extensions.isRawFast
-import org.fossify.commons.extensions.isSvg
-import org.fossify.commons.extensions.isVideoFast
 import org.fossify.commons.extensions.launchMoreAppsFromUsIntent
-import org.fossify.commons.extensions.recycleBinPath
 import org.fossify.commons.extensions.sdCardPath
 import org.fossify.commons.extensions.showErrorToast
 import org.fossify.commons.extensions.toFileDirItem
 import org.fossify.commons.extensions.toast
 import org.fossify.commons.extensions.underlineText
 import org.fossify.commons.extensions.viewBinding
-import org.fossify.commons.helpers.DAY_SECONDS
 import org.fossify.commons.helpers.FAVORITES
 import org.fossify.commons.helpers.SORT_BY_DATE_MODIFIED
 import org.fossify.commons.helpers.SORT_BY_DATE_TAKEN
@@ -93,6 +87,7 @@ import org.fossify.gallery.extensions.getDistinctPath
 import org.fossify.gallery.extensions.getFavoritePaths
 import org.fossify.gallery.extensions.getNoMediaFoldersSync
 import org.fossify.gallery.extensions.getOTGFolderChildrenNames
+import org.fossify.gallery.extensions.getShownMediaFiles
 import org.fossify.gallery.extensions.getSortedDirectories
 import org.fossify.gallery.extensions.handleExcludedFolderPasswordProtection
 import org.fossify.gallery.extensions.handleMediaManagementPrompt
@@ -112,6 +107,7 @@ import org.fossify.gallery.extensions.updateWidgets
 import com.qtalk.recyclerviewfastscroller.RecyclerViewFastScroller
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.debounce
@@ -134,25 +130,22 @@ import org.fossify.gallery.helpers.GROUP_BY_LAST_MODIFIED_MONTHLY
 import org.fossify.gallery.helpers.GROUP_DESCENDING
 import org.fossify.gallery.helpers.LOCATION_INTERNAL
 import org.fossify.gallery.helpers.MAX_COLUMN_COUNT
-import org.fossify.gallery.helpers.MONTH_MILLISECONDS
 import org.fossify.gallery.helpers.MediaFetcher
 import org.fossify.gallery.helpers.MediaSyncEngine
 import org.fossify.gallery.helpers.PICKED_PATHS
 import org.fossify.gallery.helpers.RECYCLE_BIN
+import org.fossify.gallery.helpers.RecycleBinCleaner
 import org.fossify.gallery.helpers.SET_WALLPAPER_INTENT
 import org.fossify.gallery.helpers.SHOW_ALL
 import org.fossify.gallery.helpers.SHOW_TEMP_HIDDEN_DURATION
 import org.fossify.gallery.helpers.SKIP_AUTHENTICATION
-import org.fossify.gallery.helpers.TYPE_GIFS
-import org.fossify.gallery.helpers.TYPE_IMAGES
-import org.fossify.gallery.helpers.TYPE_RAWS
 import org.fossify.gallery.helpers.TYPE_SVGS
-import org.fossify.gallery.helpers.TYPE_VIDEOS
 import org.fossify.gallery.helpers.getDefaultFileFilter
 import org.fossify.gallery.helpers.getPermissionToRequest
 import org.fossify.gallery.helpers.getPermissionsToRequest
 import org.fossify.gallery.interfaces.DirectoryOperationsListener
 import org.fossify.gallery.jobs.MediaSyncWorker
+import org.fossify.gallery.jobs.RecycleBinCleanupWorker
 import org.fossify.gallery.models.Directory
 import java.io.File
 import java.io.FileInputStream
@@ -169,6 +162,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         private const val GRID_ITEM_VIEW_CACHE_SIZE = 12
         private const val SPAM_FOLDER_THRESHOLD = 50
         private const val EVER_SHOWN_RESCAN_INTERVAL = 30
+        private const val BIN_CHECK_DELAY_MS = 3000L
     }
 
     private var mIsPickImageIntent = false
@@ -566,6 +560,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
                 R.id.stop_showing_excluded -> tryToggleTemporarilyShowExcluded()
                 R.id.create_new_folder -> createNewFolder()
                 R.id.open_recycle_bin -> openRecycleBin()
+                R.id.find_duplicates -> startActivity(Intent(this, DuplicatesActivity::class.java))
                 R.id.column_count -> changeColumnCount()
                 R.id.set_as_default_folder -> setAsDefaultFolder()
                 R.id.more_apps_from_us -> launchMoreAppsFromUsIntent()
@@ -827,6 +822,14 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
     }
 
     override fun deleteFolders(folders: ArrayList<File>) {
+        // listing big folders can take long
+        ensureBackgroundThread {
+            deleteFoldersBg(folders)
+        }
+    }
+
+    @WorkerThread
+    private fun deleteFoldersBg(folders: ArrayList<File>) {
         val fileDirItems = folders
             .asSequence()
             .filter { it.isDirectory }
@@ -864,19 +867,8 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         }
 
         val itemsToDelete = ArrayList<FileDirItem>()
-        val filter = config.filterMedia
-        val showHidden = config.shouldShowHidden
-        fileDirItems.filter { it.isDirectory }.forEach {
-            val files = File(it.path).listFiles()
-            files?.filter {
-                it.absolutePath.isMediaFile()
-                        && (showHidden || !it.name.startsWith('.'))
-                        && ((it.isImageFast() && filter and TYPE_IMAGES != 0)
-                        || (it.isVideoFast() && filter and TYPE_VIDEOS != 0)
-                        || (it.isGif() && filter and TYPE_GIFS != 0)
-                        || (it.isRawFast() && filter and TYPE_RAWS != 0)
-                        || (it.isSvg() && filter and TYPE_SVGS != 0))
-            }?.mapTo(itemsToDelete) { it.toFileDirItem(applicationContext) }
+        fileDirItems.forEach { folder ->
+            getShownMediaFiles(folder.path).mapTo(itemsToDelete) { it.toFileDirItem(applicationContext) }
         }
 
         if (config.useRecycleBin && !config.tempSkipRecycleBin) {
@@ -900,12 +892,17 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         folders: ArrayList<File>
     ) {
         val OTGPath = config.OTGPath
-        deleteFiles(fileDirItems) {
+        deleteFiles(fileDirItems) { wasSuccess ->
             runOnUiThread {
                 refreshItems()
             }
 
             ensureBackgroundThread {
+                if (wasSuccess) {
+                    // files moved into the bin have a different path there already, this does not affect them
+                    mediaDB.deleteMediaByPathsBatched(fileDirItems.map { it.path })
+                }
+
                 folders.filter { !getDoesFilePathExist(it.absolutePath, OTGPath) }.forEach {
                     directoryDB.deleteDirPath(it.absolutePath)
                 }
@@ -1805,23 +1802,20 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
     private fun getCurrentlyDisplayedDirs() = getRecyclerAdapter()?.dirs ?: ArrayList()
 
     private fun checkRecycleBinItems() {
-        if (config.useRecycleBin && config.lastBinCheck < System.currentTimeMillis() - DAY_SECONDS * 1000) {
-            config.lastBinCheck = System.currentTimeMillis()
-            Handler().postDelayed({
-                ensureBackgroundThread {
-                    try {
-                        val filesToDelete = mediaDB.getOldRecycleBinItems(
-                            System.currentTimeMillis() - MONTH_MILLISECONDS
-                        )
-                        filesToDelete.forEach {
-                            if (File(it.path.replaceFirst(RECYCLE_BIN, recycleBinPath)).delete()) {
-                                mediaDB.deleteMediumPath(it.path)
-                            }
-                        }
-                    } catch (e: Exception) {
-                    }
+        val context = applicationContext
+        GalleryDispatchers.appScope.launch(GalleryDispatchers.batchFiles) {
+            // do not compete with loading the folders
+            delay(BIN_CHECK_DELAY_MS)
+            RecycleBinCleanupWorker.updateSchedule(context)
+
+            // some devices do not let the scheduled work run while the app is closed
+            val isDue = RecycleBinCleaner.isCheckDue(context.config.lastBinCheck, System.currentTimeMillis())
+            if (isDue && RecycleBinCleaner.isEnabled(context)) {
+                try {
+                    RecycleBinCleaner.purgeExpired(context)
+                } catch (_: Exception) {
                 }
-            }, 3000L)
+            }
         }
     }
 

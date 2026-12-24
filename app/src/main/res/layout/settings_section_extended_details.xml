@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical">
+
+    <TextView
+        android:id="@+id/settings_extended_details_label"
+        style="@style/SettingsSectionLabelStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/extended_details" />
+
+    <FrameLayout
+        android:id="@+id/settings_show_extended_details_holder"
+        style="@style/SettingsHolderSwitchStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <org.fossify.commons.views.MyMaterialSwitch
+            android:id="@+id/settings_show_extended_details"
+            style="@style/SettingsSwitchStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/show_extended_details" />
+
+    </FrameLayout>
+
+    <FrameLayout
+        android:id="@+id/settings_hide_extended_details_holder"
+        style="@style/SettingsHolderSwitchStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <org.fossify.commons.views.MyMaterialSwitch
+            android:id="@+id/settings_hide_extended_details"
+            style="@style/SettingsSwitchStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/hide_extended_details" />
+
+    </FrameLayout>
+
+    <FrameLayout
+        android:id="@+id/settings_manage_extended_details_holder"
+        style="@style/SettingsHolderTextViewOneLinerStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <org.fossify.commons.views.MyTextView
+            android:id="@+id/settings_manage_extended_details"
+            style="@style/SettingsTextLabelStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/manage_extended_details" />
+
+    </FrameLayout>
+
+    <include
+        android:id="@+id/settings_extended_details_divider"
+        layout="@layout/divider" />
+
+</LinearLayout>

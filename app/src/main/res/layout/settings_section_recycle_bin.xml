@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical">
+
+    <TextView
+        android:id="@+id/settings_recycle_bin_label"
+        style="@style/SettingsSectionLabelStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/recycle_bin" />
+
+    <FrameLayout
+        android:id="@+id/settings_use_recycle_bin_holder"
+        style="@style/SettingsHolderSwitchStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <org.fossify.commons.views.MyMaterialSwitch
+            android:id="@+id/settings_use_recycle_bin"
+            style="@style/SettingsSwitchStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/move_items_into_recycle_bin" />
+
+    </FrameLayout>
+
+    <FrameLayout
+        android:id="@+id/settings_auto_clean_recycle_bin_holder"
+        style="@style/SettingsHolderSwitchStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <org.fossify.commons.views.MyMaterialSwitch
+            android:id="@+id/settings_auto_clean_recycle_bin"
+            style="@style/SettingsSwitchStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/auto_clean_recycle_bin" />
+
+    </FrameLayout>
+
+    <FrameLayout
+        android:id="@+id/settings_show_recycle_bin_holder"
+        style="@style/SettingsHolderSwitchStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <org.fossify.commons.views.MyMaterialSwitch
+            android:id="@+id/settings_show_recycle_bin"
+            style="@style/SettingsSwitchStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/show_recycle_bin" />
+
+    </FrameLayout>
+
+    <FrameLayout
+        android:id="@+id/settings_show_recycle_bin_last_holder"
+        style="@style/SettingsHolderSwitchStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <org.fossify.commons.views.MyMaterialSwitch
+            android:id="@+id/settings_show_recycle_bin_last"
+            style="@style/SettingsSwitchStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/show_recycle_bin_last" />
+
+    </FrameLayout>
+
+    <LinearLayout
+        android:id="@+id/settings_empty_recycle_bin_holder"
+        style="@style/SettingsHolderTextViewStyle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <org.fossify.commons.views.MyTextView
+            android:id="@+id/settings_empty_recycle_bin_label"
+            style="@style/SettingsTextLabelStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/empty_recycle_bin" />
+
+        <org.fossify.commons.views.MyTextView
+            android:id="@+id/settings_empty_recycle_bin_size"
+            style="@style/SettingsTextValueStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            tools:text="0 B" />
+
+    </LinearLayout>
+
+    <include
+        android:id="@+id/settings_recycle_bin_divider"
+        layout="@layout/divider" />
+
+</LinearLayout>

@@ -24,6 +24,7 @@ import android.view.WindowManager
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat.Type
 import androidx.core.view.updateLayoutParams
+import androidx.exifinterface.media.ExifInterface
 import androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_180
 import androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_270
 import androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_90
@@ -31,7 +32,9 @@ import androidx.exifinterface.media.ExifInterface.ORIENTATION_TRANSPOSE
 import androidx.exifinterface.media.ExifInterface.ORIENTATION_TRANSVERSE
 import androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION
 import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.RecyclerView
 import com.alexvasilkov.gestures.GestureController
+import com.alexvasilkov.gestures.GestureFrameLayout
 import com.alexvasilkov.gestures.State
 import com.bumptech.glide.Glide
 import com.bumptech.glide.Priority
@@ -49,7 +52,6 @@ import com.davemorrissey.labs.subscaleview.ImageRegionDecoder
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import com.github.penfeizhou.animation.apng.APNGDrawable
 import com.github.penfeizhou.animation.avif.AVIFDrawable
-import it.sephiroth.android.library.exif2.ExifInterface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -76,6 +78,7 @@ import org.fossify.gallery.activities.BaseViewerActivity
 import org.fossify.gallery.activities.PhotoVideoActivity
 import org.fossify.gallery.activities.ViewPagerActivity
 import org.fossify.gallery.adapters.PortraitPhotosAdapter
+import org.fossify.gallery.databinding.PagerPhotoGifBinding
 import org.fossify.gallery.databinding.PagerPhotoItemBinding
 import org.fossify.gallery.extensions.config
 import org.fossify.gallery.extensions.getBottomActionsHeight
@@ -85,6 +88,7 @@ import org.fossify.gallery.helpers.DeviceTierProfile
 import org.fossify.gallery.helpers.GalleryDispatchers
 import org.fossify.gallery.helpers.HIGH_TILE_DPI
 import org.fossify.gallery.helpers.LOW_TILE_DPI
+import org.fossify.gallery.helpers.LazyViewStub
 import org.fossify.gallery.helpers.MAX_ZOOM_EQUALITY_TOLERANCE
 import org.fossify.gallery.helpers.MEDIUM
 import org.fossify.gallery.helpers.MyGlideImageDecoder
@@ -149,12 +153,20 @@ class PhotoFragment : ViewPagerFragment() {
     private lateinit var binding: PagerPhotoItemBinding
     private lateinit var mMedium: Medium
 
+    // only a part of the photos needs these views, creating them for every page would be a waste
+    private lateinit var mGif: LazyViewStub<GestureFrameLayout>
+    private lateinit var mSubsampling: LazyViewStub<SubsamplingScaleImageView>
+    private lateinit var mPortraitStripe: LazyViewStub<RecyclerView>
+
     @Suppress("DEPRECATION")
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
         val arguments = requireArguments()
         binding = PagerPhotoItemBinding.inflate(inflater, container, false)
         mView = binding.root
+        mGif = LazyViewStub(binding.gifViewStub, ::setupGifView)
+        mSubsampling = LazyViewStub(binding.subsamplingViewStub, ::setupSubsamplingView)
+        mPortraitStripe = LazyViewStub(binding.photoPortraitStripeStub)
         if (!arguments.getBoolean(SHOULD_INIT_FRAGMENT, true)) {
             return mView
         }
@@ -202,9 +214,7 @@ class PhotoFragment : ViewPagerFragment() {
         val context = requireContext()
         val activity = requireActivity()
         binding.apply {
-            subsamplingView.setOnClickListener { photoClicked() }
             gesturesView.setOnClickListener { photoClicked() }
-            gifView.setOnClickListener { photoClicked() }
             instantPrevItem.setOnClickListener { listener?.goToPrevItem() }
             instantNextItem.setOnClickListener { listener?.goToNextItem() }
             panoramaOutline.setOnClickListener { openPanorama() }
@@ -213,17 +223,9 @@ class PhotoFragment : ViewPagerFragment() {
             instantNextItem.parentView = swipeContainer
 
             photoBrightnessController.initialize(activity, slideInfo, true, swipeContainer, singleTap = { x, y ->
-                if (subsamplingView.isVisible()) {
-                    subsamplingView.sendFakeClick(x, y)
-                } else {
-                    gesturesView.sendFakeClick(x, y)
-                }
+                val zoomableView = mSubsampling.viewOrNull?.takeIf { it.isVisible() }
+                (zoomableView ?: gesturesView).sendFakeClick(x, y)
             })
-
-            gifView.setOnTouchListener { _, event ->
-                if (context.config.allowDownGesture && gifViewFrame.controller.state.zoom == 1f) handleEvent(event)
-                false
-            }
 
             setupGesturesViewStateListener()
             gesturesView.setOnTouchListener { _, event ->
@@ -231,11 +233,6 @@ class PhotoFragment : ViewPagerFragment() {
                 if (allowDownGesture && abs(mCurrentGestureViewZoom - mInitialZoom) < MAX_ZOOM_EQUALITY_TOLERANCE) {
                     handleEvent(event)
                 }
-                false
-            }
-
-            subsamplingView.setOnTouchListener { _, event ->
-                if (subsamplingView.isZoomedOut() && context.config.allowDownGesture) handleEvent(event)
                 false
             }
         }
@@ -246,6 +243,26 @@ class PhotoFragment : ViewPagerFragment() {
                 height = resources.getBottomActionsHeight() + system.bottom
             }
             insets
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupGifView(frame: GestureFrameLayout) {
+        PagerPhotoGifBinding.bind(frame).gifView.apply {
+            setOnClickListener { photoClicked() }
+            setOnTouchListener { _, event ->
+                if (context.config.allowDownGesture && frame.controller.state.zoom == 1f) handleEvent(event)
+                false
+            }
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupSubsamplingView(subsamplingView: SubsamplingScaleImageView) {
+        subsamplingView.setOnClickListener { photoClicked() }
+        subsamplingView.setOnTouchListener { view, event ->
+            if (subsamplingView.isZoomedOut() && view.context.config.allowDownGesture) handleEvent(event)
+            false
         }
     }
 
@@ -326,7 +343,7 @@ class PhotoFragment : ViewPagerFragment() {
             config.showHighestQuality != mStoredShowHighestQuality
         if (settingsChanged) {
             mIsSubsamplingVisible = false
-            binding.subsamplingView.beGone()
+            mSubsampling.viewOrNull?.beGone()
             loadImage()
         } else {
             restoreVisibleContentOnResume()
@@ -336,16 +353,17 @@ class PhotoFragment : ViewPagerFragment() {
 
     private fun hasAnimatedDrawable(): Boolean = mAnimatedDrawable != null || mLegacyAnimatable != null
 
+    @Suppress("CyclomaticComplexMethod")
     private fun restoreVisibleContentOnResume() {
         val isAnimatedType = mMedium.isGIF() || mMedium.isApng() || mMedium.isAvif()
         val isAnimated = isAnimatedType || hasAnimatedDrawable()
-        val needsGifReload = mMedium.isGIF() && mAnimatedDrawable == null && binding.gifViewFrame.isVisible()
+        val needsGifReload = mMedium.isGIF() && mAnimatedDrawable == null && mGif.viewOrNull?.isVisible() == true
         val needsBitmapReload = binding.gesturesView.drawable == null && !mIsSubsamplingVisible && !isAnimated
         when {
             needsGifReload -> loadGif()
             needsBitmapReload -> loadBitmap()
             mIsSubsamplingVisible && mShouldResetImage -> {
-                binding.subsamplingView.onGlobalLayout { binding.subsamplingView.resetView() }
+                mSubsampling.view.apply { onGlobalLayout { resetView() } }
             }
             !isAnimated && !mIsSubsamplingVisible -> scheduleZoomableView()
         }
@@ -357,7 +375,7 @@ class PhotoFragment : ViewPagerFragment() {
         mLegacyAnimatable = null
         mLoadZoomableViewHandler.removeCallbacksAndMessages(null)
         if (::binding.isInitialized && activity?.isDestroyed == false) {
-            binding.subsamplingView.recycle()
+            mSubsampling.viewOrNull?.recycle()
             try {
                 context?.let { Glide.with(it).clear(binding.gesturesView) }
             } catch (_: Exception) {
@@ -377,7 +395,7 @@ class PhotoFragment : ViewPagerFragment() {
                     measureScreen()
                     mLoadZoomableViewHandler.postDelayed({
                         if (isAdded && view != null) {
-                            binding.gifViewFrame.controller.resetState()
+                            mGif.viewOrNull?.controller?.resetState()
                             loadGif()
                         }
                     }, GIF_RESET_DELAY_MS)
@@ -462,7 +480,9 @@ class PhotoFragment : ViewPagerFragment() {
     private fun loadGifLegacy(pathToLoad: String) {
         val appContext = context?.applicationContext ?: return
         binding.gesturesView.beGone()
-        binding.gifViewFrame.beVisible()
+        val gifFrame = mGif.view
+        gifFrame.beVisible()
+        val gifView = PagerPhotoGifBinding.bind(gifFrame).gifView
         viewLifecycleOwner.lifecycleScope.launch(GalleryDispatchers.ioMediaStore) {
             try {
                 val source = if (pathToLoad.startsWith("content://") || pathToLoad.startsWith("file://")) {
@@ -470,7 +490,7 @@ class PhotoFragment : ViewPagerFragment() {
                 } else {
                     InputSource.FileSource(pathToLoad)
                 }
-                binding.gifView.setInputSource(source)
+                gifView.setInputSource(source)
             } catch (_: Throwable) {
                 withContext(Dispatchers.Main) {
                     if (isAdded && view != null) {
@@ -535,7 +555,7 @@ class PhotoFragment : ViewPagerFragment() {
 
     private fun bindLegacyAnimatedDrawable(drawable: Drawable) {
         stopAnimations()
-        binding.gifViewFrame.beGone()
+        mGif.viewOrNull?.beGone()
         binding.gesturesView.rotation = 0f
         binding.gesturesView.beVisible()
         binding.gesturesView.setImageDrawable(drawable)
@@ -576,7 +596,7 @@ class PhotoFragment : ViewPagerFragment() {
             .fitCenter()
             .run { if (mCurrentRotationDegrees != 0) transform(Rotate(mCurrentRotationDegrees)) else this }
 
-        binding.gifViewFrame.beGone()
+        mGif.viewOrNull?.beGone()
         binding.gesturesView.rotation = 0f
         binding.gesturesView.beVisible()
         Glide.with(ctx)
@@ -674,7 +694,7 @@ class PhotoFragment : ViewPagerFragment() {
         addZoomableView: Boolean
     ) {
         stopAnimations()
-        binding.gifViewFrame.beGone()
+        mGif.viewOrNull?.beGone()
         binding.gesturesView.beVisible()
         binding.gesturesView.setImageDrawable(decoded)
         binding.gesturesView.rotation = rotationDegrees.toFloat()
@@ -784,9 +804,10 @@ class PhotoFragment : ViewPagerFragment() {
             curWidth += itemWidth
         }
         val sideElementWidth = curWidth - screenWidth
+        val stripe = mPortraitStripe.view
         val adapter = PortraitPhotosAdapter(requireContext(), paths, sideElementWidth) { position, x ->
             if (!mIsFullscreen) {
-                binding.photoPortraitStripe.smoothScrollBy((x + itemWidth / 2) - screenWidth / 2, 0)
+                stripe.smoothScrollBy((x + itemWidth / 2) - screenWidth / 2, 0)
                 if (paths[position] != mCurrentPortraitPhotoPath) {
                     mCurrentPortraitPhotoPath = paths[position]
                     hideZoomableView()
@@ -794,16 +815,16 @@ class PhotoFragment : ViewPagerFragment() {
                 }
             }
         }
-        binding.photoPortraitStripe.adapter = adapter
+        stripe.adapter = adapter
         if (coverIndex != -1) {
             mCurrentPortraitPhotoPath = paths[coverIndex]
-            setupStripeUpListener(adapter, screenWidth, itemWidth)
-            binding.photoPortraitStripe.onGlobalLayout {
-                binding.photoPortraitStripe.scrollBy((coverIndex - fakeItemsCnt) * itemWidth, 0)
+            setupStripeUpListener(stripe, adapter, screenWidth, itemWidth)
+            stripe.onGlobalLayout {
+                stripe.scrollBy((coverIndex - fakeItemsCnt) * itemWidth, 0)
                 adapter.setCurrentPhoto(coverIndex)
-                binding.photoPortraitStripeWrapper.beVisible()
+                stripe.beVisible()
                 if (mIsFullscreen) {
-                    binding.photoPortraitStripeWrapper.alpha = 0f
+                    stripe.alpha = 0f
                 }
             }
         }
@@ -835,8 +856,13 @@ class PhotoFragment : ViewPagerFragment() {
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun setupStripeUpListener(adapter: PortraitPhotosAdapter, screenWidth: Int, itemWidth: Int) {
-        binding.photoPortraitStripe.setOnTouchListener { _, event ->
+    private fun setupStripeUpListener(
+        stripe: RecyclerView,
+        adapter: PortraitPhotosAdapter,
+        screenWidth: Int,
+        itemWidth: Int
+    ) {
+        stripe.setOnTouchListener { _, event ->
             if (event.action == MotionEvent.ACTION_UP || event.action == MotionEvent.ACTION_CANCEL) {
                 var closestIndex = -1
                 var closestDistance = Int.MAX_VALUE
@@ -889,7 +915,7 @@ class PhotoFragment : ViewPagerFragment() {
         val minTileDpi = if (showHighestQuality) -1 else getMinTileDpi()
         val newOrientation = normalizeOrientation(rotation + mCurrentRotationDegrees)
 
-        binding.subsamplingView.apply {
+        mSubsampling.view.apply {
             setMaxTileSize(DeviceTierProfile.maxTileSizePx)
             setMinimumTileDpi(minTileDpi)
             background = ColorDrawable(Color.TRANSPARENT)
@@ -913,7 +939,7 @@ class PhotoFragment : ViewPagerFragment() {
         object : SubsamplingScaleImageView.OnImageEventListener {
             override fun onReady() {
                 val ctx = context ?: return
-                binding.subsamplingView.apply {
+                mSubsampling.view.apply {
                     background = ColorDrawable(
                         if (blackBackground) Color.BLACK else ctx.getProperBackgroundColor()
                     )
@@ -928,17 +954,18 @@ class PhotoFragment : ViewPagerFragment() {
 
             override fun onImageLoadError(e: Exception) {
                 binding.gesturesView.controller.settings.isZoomEnabled = true
-                binding.subsamplingView.background = ColorDrawable(Color.TRANSPARENT)
+                mSubsampling.view.background = ColorDrawable(Color.TRANSPARENT)
                 mIsSubsamplingVisible = false
-                binding.subsamplingView.beGone()
+                mSubsampling.view.beGone()
             }
 
             override fun onImageRotation(degrees: Int) {
                 val fullRotation = normalizeOrientation(rotation + degrees)
                 val isQuarterTurn = fullRotation == QUARTER_TURN_DEGREES || fullRotation == THREE_QUARTER_TURN_DEGREES
-                val useWidth = if (isQuarterTurn) binding.subsamplingView.sHeight else binding.subsamplingView.sWidth
-                val useHeight = if (isQuarterTurn) binding.subsamplingView.sWidth else binding.subsamplingView.sHeight
-                binding.subsamplingView.doubleTapZoomScale = getDoubleTapZoomScale(useWidth, useHeight)
+                val subsamplingView = mSubsampling.view
+                val useWidth = if (isQuarterTurn) subsamplingView.sHeight else subsamplingView.sWidth
+                val useHeight = if (isQuarterTurn) subsamplingView.sWidth else subsamplingView.sHeight
+                subsamplingView.doubleTapZoomScale = getDoubleTapZoomScale(useWidth, useHeight)
                 mCurrentRotationDegrees = (mCurrentRotationDegrees + degrees) % FULL_TURN_DEGREES
                 loadBitmap(false)
                 (activity as? ViewPagerActivity)?.refreshMenuItems()
@@ -985,26 +1012,23 @@ class PhotoFragment : ViewPagerFragment() {
             val isContent = path.startsWith("content:/")
             val isOtg = appContext.isPathOnOTG(path)
             if (isContent || isOtg) {
-                readOrientationViaLibrary(appContext, path, isContent)
+                readOrientationFromStream(appContext, path, isContent)
             } else {
-                val exif = androidx.exifinterface.media.ExifInterface(path)
-                exif.getAttributeInt(TAG_ORIENTATION, -1)
+                ExifInterface(path).getAttributeInt(TAG_ORIENTATION, -1)
             }
         } catch (_: Throwable) {
             try {
-                readOrientationViaLibrary(appContext, path, path.startsWith("content:/"))
+                readOrientationFromStream(appContext, path, path.startsWith("content:/"))
             } catch (_: Throwable) {
                 -1
             }
         }
     }
 
-    private fun readOrientationViaLibrary(appContext: Context, path: String, isContent: Boolean): Int {
+    private fun readOrientationFromStream(appContext: Context, path: String, isContent: Boolean): Int {
         val uri = if (isContent) Uri.parse(path) else Uri.fromFile(File(path))
         return appContext.contentResolver.openInputStream(uri)?.use { stream ->
-            val exif = ExifInterface()
-            exif.readExif(stream, ExifInterface.Options.OPTION_ALL)
-            exif.getTag(ExifInterface.TAG_ORIENTATION)?.getValueAsInt(-1) ?: -1
+            ExifInterface(stream).getAttributeInt(TAG_ORIENTATION, -1)
         } ?: -1
     }
 
@@ -1030,7 +1054,7 @@ class PhotoFragment : ViewPagerFragment() {
 
     fun rotateImageViewBy(degrees: Int) {
         if (mIsSubsamplingVisible) {
-            binding.subsamplingView.rotateBy(degrees)
+            mSubsampling.view.rotateBy(degrees)
         } else {
             mCurrentRotationDegrees = (mCurrentRotationDegrees + degrees) % FULL_TURN_DEGREES
             mLoadZoomableViewHandler.removeCallbacksAndMessages(null)
@@ -1065,8 +1089,10 @@ class PhotoFragment : ViewPagerFragment() {
     private fun hideZoomableView() {
         if (context?.config?.allowZoomingImages == true || mIsSubsamplingVisible) {
             mIsSubsamplingVisible = false
-            binding.subsamplingView.recycle()
-            binding.subsamplingView.beGone()
+            mSubsampling.viewOrNull?.apply {
+                recycle()
+                beGone()
+            }
             mLoadZoomableViewHandler.removeCallbacksAndMessages(null)
         }
     }
@@ -1095,7 +1121,7 @@ class PhotoFragment : ViewPagerFragment() {
                 bottomActionsDummy.beVisible()
             }
             if (mWasInit && mMedium.isPortrait()) {
-                photoPortraitStripeWrapper.animate().alpha(if (isFullscreen) 0f else 1f).start()
+                mPortraitStripe.viewOrNull?.animate()?.alpha(if (isFullscreen) 0f else 1f)?.start()
             }
         }
     }

@@ -94,6 +94,14 @@
             android:parentActivityName=".activities.MainActivity" />
 
         <activity
+            android:name=".activities.DuplicatesActivity"
+            android:configChanges="orientation|screenLayout|screenSize|smallestScreenSize"
+            android:exported="false"
+            android:label="@string/find_duplicates"
+            android:parentActivityName=".activities.MainActivity"
+            android:resizeableActivity="true" />
+
+        <activity
             android:name=".activities.SearchActivity"
             android:configChanges="orientation"
             android:exported="false"

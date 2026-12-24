@@ -1,6 +1,6 @@
 package org.fossify.gallery.models
 
-import android.graphics.Bitmap
-import com.zomato.photofilters.imageprocessors.Filter
+import org.fossify.gallery.helpers.GpuFilter
+import org.fossify.gallery.views.FilteredBitmapDrawable
 
-data class FilterItem(var bitmap: Bitmap, val filter: Filter)
+class FilterItem(val filter: GpuFilter, val thumbnail: FilteredBitmapDrawable)
