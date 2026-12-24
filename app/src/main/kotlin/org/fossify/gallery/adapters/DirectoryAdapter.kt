@@ -6,19 +6,25 @@ import android.content.pm.ShortcutManager
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Icon
 import android.text.TextUtils
+import android.util.SparseIntArray
 import android.view.Menu
 import android.view.MotionEvent
-import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.RelativeLayout
 import androidx.appcompat.content.res.AppCompatResources
+import androidx.core.content.ContextCompat
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.RecyclerView
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.bumptech.glide.Glide
+import com.bumptech.glide.RequestManager
 import com.google.gson.Gson
 import com.qtalk.recyclerviewfastscroller.RecyclerViewFastScroller
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.fossify.commons.activities.BaseSimpleActivity
 import org.fossify.commons.adapters.MyRecyclerViewAdapter
 import org.fossify.commons.dialogs.ConfirmationDialog
@@ -86,11 +92,13 @@ import org.fossify.gallery.extensions.mediaDB
 import org.fossify.gallery.extensions.removeNoMedia
 import org.fossify.gallery.extensions.showRecycleBinEmptyingDialog
 import org.fossify.gallery.extensions.tryCopyMoveFilesTo
+import org.fossify.gallery.glide.ThumbnailRequestFactory
 import org.fossify.gallery.helpers.DIRECTORY
 import org.fossify.gallery.helpers.FOLDER_MEDIA_CNT_BRACKETS
 import org.fossify.gallery.helpers.FOLDER_MEDIA_CNT_LINE
 import org.fossify.gallery.helpers.FOLDER_STYLE_ROUNDED_CORNERS
 import org.fossify.gallery.helpers.FOLDER_STYLE_SQUARE
+import org.fossify.gallery.helpers.GalleryDispatchers
 import org.fossify.gallery.helpers.LOCATION_INTERNAL
 import org.fossify.gallery.helpers.LOCATION_SD
 import org.fossify.gallery.helpers.PATH
@@ -103,11 +111,13 @@ import org.fossify.gallery.helpers.TYPE_IMAGES
 import org.fossify.gallery.helpers.TYPE_RAWS
 import org.fossify.gallery.helpers.TYPE_SVGS
 import org.fossify.gallery.helpers.TYPE_VIDEOS
+import org.fossify.gallery.helpers.applyGpuRoundedCorners
 import org.fossify.gallery.interfaces.DirectoryOperationsListener
 import org.fossify.gallery.models.AlbumCover
 import org.fossify.gallery.models.Directory
 import java.io.File
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicLong
 
 class DirectoryAdapter(
     activity: BaseSimpleActivity,
@@ -123,26 +133,82 @@ class DirectoryAdapter(
 
     private val config = activity.config
     private val isListViewType = config.viewTypeFolders == VIEW_TYPE_LIST
-    private var pinnedFolders = config.pinnedFolders
+    private var pinnedFolders: HashSet<String> = HashSet(config.pinnedFolders)
     private var scrollHorizontally = config.scrollHorizontally
     private var animateGifs = config.animateGifs
     private var cropThumbnails = config.cropThumbnails
     private var groupDirectSubfolders = config.groupDirectSubfolders
-    private var currentDirectoriesHash = dirs.hashCode()
-    private var lockedFolderPaths = ArrayList<String>()
+    private val lockedFolderPaths = HashSet<String>()
+    private val keyToPosition = SparseIntArray()
+    private val diffGeneration = AtomicLong(0L)
     private var isDragAndDropping = false
     private var startReorderDragListener: StartReorderDragListener? = null
+
+    val glideRequestManager: RequestManager = Glide.with(activity)
+    private val placeholderDrawable = ColorDrawable(
+        ContextCompat.getColor(activity, org.fossify.commons.R.color.md_grey_black)
+    )
+    private val dirLockBgColor = activity.getProperBackgroundColor()
+    private val dirLockBackground = ColorDrawable(dirLockBgColor)
+    private val dirLockTintColor = dirLockBgColor.getContrastColor()
+    private val warningDrawable by lazy {
+        AppCompatResources.getDrawable(activity, R.drawable.ic_vector_warning_colored)
+    }
 
     private var showMediaCount = config.showFolderMediaCount
     private var folderStyle = config.folderStyle
     private var limitFolderTitle = config.limitFolderTitle
+    private val roundedCornersMode = when {
+        isListViewType -> ROUNDED_CORNERS_SMALL
+        folderStyle == FOLDER_STYLE_SQUARE -> ROUNDED_CORNERS_NONE
+        else -> ROUNDED_CORNERS_BIG
+    }
+    private val roundedCornerRadiusPx = when (roundedCornersMode) {
+        ROUNDED_CORNERS_SMALL -> resources.getDimension(org.fossify.commons.R.dimen.rounded_corner_radius_small)
+        ROUNDED_CORNERS_BIG -> resources.getDimension(org.fossify.commons.R.dimen.rounded_corner_radius_big)
+        else -> 0f
+    }
+    val bucketSizePx: Int = ThumbnailRequestFactory.computeBucketSize(
+        resources.displayMetrics.widthPixels,
+        if (isListViewType) 1 else config.dirColumnCnt
+    )
     var directorySorting = config.directorySorting
     var dateFormat = config.dateFormat
     var timeFormat = activity.getTimeFormat()
 
     init {
+        rebuildKeyIndex()
         setupDragListener(true)
         fillLockedFolders()
+    }
+
+    private fun rebuildKeyIndex() {
+        keyToPosition.clear()
+        for (i in 0 until dirs.size) {
+            keyToPosition.put(dirs[i].path.hashCode(), i)
+        }
+    }
+
+    fun getPreloadModel(position: Int): Any? {
+        val dir = dirs.getOrNull(position) ?: return null
+        if (lockedFolderPaths.contains(dir.path)) {
+            return null
+        }
+        return dir.tmb.takeIf { it.isNotEmpty() }
+    }
+
+    fun getPreloadSignature(position: Int) =
+        dirs.getOrNull(position)?.let { com.bumptech.glide.signature.ObjectKey(it.getKey()) }
+
+    fun getPreloadOptions() = ThumbnailRequestFactory.buildOptions(
+        cropThumbnails = cropThumbnails,
+        needsAlpha = false,
+        bucketSizePx = bucketSizePx,
+        placeholder = placeholderDrawable
+    )
+
+    companion object {
+        const val MAX_RECYCLED_DIR_VIEWS = 24
     }
 
     override fun getActionMenuId() = R.menu.cab_directories
@@ -154,13 +220,103 @@ class DirectoryAdapter(
             else -> DirectoryItemGridRoundedCornersBinding.inflate(layoutInflater, parent, false)
         }
 
+        val itemBinding = when (binding) {
+            is DirectoryItemListBinding -> binding.toItemBinding()
+            is DirectoryItemGridSquareBinding -> binding.toItemBinding()
+            is DirectoryItemGridRoundedCornersBinding -> binding.toItemBinding()
+            else -> error("Unexpected binding: $binding")
+        }
+        applyInvariantItemSetup(itemBinding)
+        binding.root.setTag(R.id.tag_item_binding, itemBinding)
         return createViewHolder(binding.root)
+    }
+
+    private fun applyInvariantItemSetup(itemBinding: DirectoryItemBinding) {
+        itemBinding.apply {
+            if (!isListViewType && folderStyle == FOLDER_STYLE_SQUARE) {
+                applyGridLayoutParams(this)
+            }
+            dirThumbnail.isHorizontalScrolling = scrollHorizontally
+            dirThumbnail.applyGpuRoundedCorners(roundedCornerRadiusPx)
+            dirLock.background = dirLockBackground
+            dirLock.applyColorFilter(dirLockTintColor)
+
+            if (scrollHorizontally && !isListViewType && folderStyle == FOLDER_STYLE_ROUNDED_CORNERS) {
+                applyHorizontalRoundedCornerRules(this)
+            }
+
+            if (limitFolderTitle) {
+                dirName.setSingleLine()
+                dirName.ellipsize = TextUtils.TruncateAt.MIDDLE
+            }
+
+            applyThemeColors(this)
+        }
+    }
+
+    private fun applyGridLayoutParams(itemBinding: DirectoryItemBinding) {
+        val targetW = if (scrollHorizontally) {
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        } else {
+            ViewGroup.LayoutParams.MATCH_PARENT
+        }
+        val targetH = if (scrollHorizontally) {
+            ViewGroup.LayoutParams.MATCH_PARENT
+        } else {
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        }
+        val existing = itemBinding.root.layoutParams
+        itemBinding.root.layoutParams = if (existing != null) {
+            existing.width = targetW
+            existing.height = targetH
+            existing
+        } else {
+            ViewGroup.LayoutParams(targetW, targetH)
+        }
+    }
+
+    private fun applyHorizontalRoundedCornerRules(itemBinding: DirectoryItemBinding) {
+        itemBinding.apply {
+            (dirThumbnail.layoutParams as RelativeLayout.LayoutParams).addRule(RelativeLayout.ABOVE, dirName.id)
+            val photoCntParams = photoCnt.layoutParams as RelativeLayout.LayoutParams
+            val nameParams = dirName.layoutParams as RelativeLayout.LayoutParams
+            nameParams.removeRule(RelativeLayout.BELOW)
+            if (showMediaCount == FOLDER_MEDIA_CNT_LINE) {
+                nameParams.addRule(RelativeLayout.ABOVE, photoCnt.id)
+                nameParams.removeRule(RelativeLayout.ALIGN_PARENT_BOTTOM)
+                photoCntParams.removeRule(RelativeLayout.BELOW)
+                photoCntParams.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM)
+            } else {
+                nameParams.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM)
+            }
+        }
+    }
+
+    private fun applyThemeColors(itemBinding: DirectoryItemBinding) {
+        itemBinding.apply {
+            dirCheck.background?.mutate()?.applyColorFilter(properPrimaryColor)
+            dirCheck.applyColorFilter(contrastColor)
+
+            if (isListViewType || folderStyle == FOLDER_STYLE_ROUNDED_CORNERS) {
+                photoCnt.setTextColor(textColor)
+                dirName.setTextColor(textColor)
+                dirLocation.applyColorFilter(textColor)
+            }
+
+            if (isListViewType) {
+                dirPath?.setTextColor(textColor)
+                dirPin.applyColorFilter(textColor)
+            }
+            appliedTextColor = textColor
+            appliedPrimaryColor = properPrimaryColor
+        }
     }
 
     override fun onBindViewHolder(holder: MyRecyclerViewAdapter.ViewHolder, position: Int) {
         val dir = dirs.getOrNull(position) ?: return
-        holder.bindView(dir, true, !isPickIntent) { itemView, adapterPosition ->
-            setupView(itemView, dir, holder)
+        holder.bindView(dir, true, !isPickIntent) { itemView, _ ->
+            val itemBinding = itemView.getTag(R.id.tag_item_binding) as? DirectoryItemBinding ?: return@bindView
+            setupView(itemBinding, dir, holder)
         }
         bindViewHolder(holder)
     }
@@ -230,12 +386,13 @@ class DirectoryAdapter(
 
     override fun getItemSelectionKey(position: Int) = dirs.getOrNull(position)?.path?.hashCode()
 
-    override fun getItemKeyPosition(key: Int) = dirs.indexOfFirst { it.path.hashCode() == key }
+    override fun getItemKeyPosition(key: Int) = keyToPosition.get(key, -1)
 
     override fun onActionModeCreated() {}
 
     override fun onActionModeDestroyed() {
         if (isDragAndDropping) {
+            rebuildKeyIndex()
             notifyDataSetChanged()
 
             val reorderedFoldersList = dirs.map { it.path }
@@ -249,7 +406,8 @@ class DirectoryAdapter(
     override fun onViewRecycled(holder: ViewHolder) {
         super.onViewRecycled(holder)
         if (!activity.isDestroyed) {
-            Glide.with(activity).clear(bindItem(holder.itemView).dirThumbnail)
+            val itemBinding = holder.itemView.getTag(R.id.tag_item_binding) as? DirectoryItemBinding ?: return
+            glideRequestManager.clear(itemBinding.dirThumbnail)
         }
     }
 
@@ -275,6 +433,8 @@ class DirectoryAdapter(
             dirs.add(0, tempItem)
         }
 
+        diffGeneration.incrementAndGet()
+        rebuildKeyIndex()
         notifyDataSetChanged()
     }
 
@@ -286,6 +446,8 @@ class DirectoryAdapter(
             dirs.add(dirs.size, tempItem)
         }
 
+        diffGeneration.incrementAndGet()
+        rebuildKeyIndex()
         notifyDataSetChanged()
     }
 
@@ -467,8 +629,9 @@ class DirectoryAdapter(
                         notifyItemRemoved(it)
                     }
 
-                    currentDirectoriesHash = newDirs.hashCode()
                     dirs = newDirs
+                    diffGeneration.incrementAndGet()
+                    rebuildKeyIndex()
 
                     finishActMode()
                     listener?.updateDirectories(newDirs)
@@ -550,8 +713,7 @@ class DirectoryAdapter(
             config.removePinnedFolders(getSelectedPaths().toHashSet())
         }
 
-        currentDirectoriesHash = 0
-        pinnedFolders = config.pinnedFolders
+        pinnedFolders = HashSet(config.pinnedFolders)
         listener?.recheckPinnedFolders()
     }
 
@@ -630,7 +792,7 @@ class DirectoryAdapter(
             val dir = getFirstSelectedItem() ?: return
             val path = dir.path
             val drawable = resources.getDrawable(R.drawable.shortcut_image).mutate()
-            val coverThumbnail = config.parseAlbumCovers().firstOrNull { it.tmb == dir.path }?.tmb ?: dir.tmb
+            val coverThumbnail = config.parseAlbumCovers().firstOrNull { it.path == dir.path }?.tmb ?: dir.tmb
             activity.getShortcutImage(coverThumbnail, drawable) {
                 val intent = Intent(activity, MediaActivity::class.java)
                 intent.action = Intent.ACTION_VIEW
@@ -802,23 +964,41 @@ class DirectoryAdapter(
 
     private fun getFirstSelectedItemPath() = getFirstSelectedItem()?.path
 
-    private fun getItemWithKey(key: Int): Directory? = dirs.firstOrNull { it.path.hashCode() == key }
+    private fun getItemWithKey(key: Int): Directory? {
+        val pos = keyToPosition.get(key, -1)
+        return if (pos in dirs.indices) dirs[pos] else null
+    }
 
     private fun fillLockedFolders() {
         lockedFolderPaths.clear()
-        dirs.map { it.path }.filter { config.isFolderProtected(it) }.forEach {
-            lockedFolderPaths.add(it)
+        for (dir in dirs) {
+            if (config.isFolderProtected(dir.path)) {
+                lockedFolderPaths.add(dir.path)
+            }
         }
     }
 
     fun updateDirs(newDirs: ArrayList<Directory>) {
-        val directories = newDirs.clone() as ArrayList<Directory>
-        if (directories.hashCode() != currentDirectoriesHash) {
-            currentDirectoriesHash = directories.hashCode()
-            dirs = directories
-            fillLockedFolders()
-            notifyDataSetChanged()
-            finishActMode()
+        val newSnapshot = ArrayList(newDirs)
+        val oldSnapshot = ArrayList(dirs)
+        val gen = diffGeneration.incrementAndGet()
+        GalleryDispatchers.appScope.launch(GalleryDispatchers.cpuCompute) {
+            val diffResult = DiffUtil.calculateDiff(DirectoryDiffCallback(oldSnapshot, newSnapshot), false)
+            withContext(Dispatchers.Main) {
+                if (diffGeneration.get() != gen || activity.isDestroyed) {
+                    return@withContext
+                }
+                dirs = newSnapshot
+                rebuildKeyIndex()
+                fillLockedFolders()
+                diffResult.dispatchUpdatesTo(this@DirectoryAdapter)
+                if (selectedKeys.isNotEmpty()) {
+                    val hasInvalidKey = selectedKeys.any { keyToPosition.get(it, -1) == -1 }
+                    if (hasInvalidKey) {
+                        finishActMode()
+                    }
+                }
+            }
         }
     }
 
@@ -832,66 +1012,39 @@ class DirectoryAdapter(
         notifyDataSetChanged()
     }
 
-    private fun setupView(view: View, directory: Directory, holder: ViewHolder) {
+    private fun setupView(itemBinding: DirectoryItemBinding, directory: Directory, holder: ViewHolder) {
+        if (itemBinding.appliedTextColor != textColor || itemBinding.appliedPrimaryColor != properPrimaryColor) {
+            applyThemeColors(itemBinding)
+        }
         val isSelected = selectedKeys.contains(directory.path.hashCode())
-        bindItem(view).apply {
-            dirPath?.text = "${directory.path.substringBeforeLast("/")}/"
-            val thumbnailType = when {
-                directory.tmb.isVideoFast() -> TYPE_VIDEOS
-                directory.tmb.isGif() -> TYPE_GIFS
-                directory.tmb.isRawFast() -> TYPE_RAWS
-                directory.tmb.isSvg() -> TYPE_SVGS
-                else -> TYPE_IMAGES
+        itemBinding.apply {
+            if (dirThumbnail.scaleType != ImageView.ScaleType.FIT_CENTER) {
+                dirThumbnail.scaleType = ImageView.ScaleType.FIT_CENTER
             }
-
             dirCheck.beVisibleIf(isSelected)
-            if (isSelected) {
-                dirCheck.background?.applyColorFilter(properPrimaryColor)
-                dirCheck.applyColorFilter(contrastColor)
-            }
-
             if (isListViewType) {
                 dirHolder.isSelected = isSelected
             }
+            bindDirectoryThumbnail(this, directory)
+            bindDirectoryMetaText(this, directory)
+            bindDragHandle(this, holder)
+        }
+    }
 
-            if (scrollHorizontally && !isListViewType && folderStyle == FOLDER_STYLE_ROUNDED_CORNERS) {
-                (dirThumbnail.layoutParams as RelativeLayout.LayoutParams).addRule(RelativeLayout.ABOVE, dirName.id)
-
-                val photoCntParams = (photoCnt.layoutParams as RelativeLayout.LayoutParams)
-                val nameParams = (dirName.layoutParams as RelativeLayout.LayoutParams)
-                nameParams.removeRule(RelativeLayout.BELOW)
-
-                if (config.showFolderMediaCount == FOLDER_MEDIA_CNT_LINE) {
-                    nameParams.addRule(RelativeLayout.ABOVE, photoCnt.id)
-                    nameParams.removeRule(RelativeLayout.ALIGN_PARENT_BOTTOM)
-
-                    photoCntParams.removeRule(RelativeLayout.BELOW)
-                    photoCntParams.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM)
-                } else {
-                    nameParams.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM)
-                }
-            }
-
+    private fun bindDirectoryThumbnail(itemBinding: DirectoryItemBinding, directory: Directory) {
+        val thumbnailType = when {
+            directory.tmb.isVideoFast() -> TYPE_VIDEOS
+            directory.tmb.isGif() -> TYPE_GIFS
+            directory.tmb.isRawFast() -> TYPE_RAWS
+            directory.tmb.isSvg() -> TYPE_SVGS
+            else -> TYPE_IMAGES
+        }
+        itemBinding.apply {
             if (lockedFolderPaths.contains(directory.path)) {
                 dirLock.beVisible()
-                dirLock.background = ColorDrawable(root.context.getProperBackgroundColor())
-                dirLock.applyColorFilter(root.context.getProperBackgroundColor().getContrastColor())
+                glideRequestManager.clear(dirThumbnail)
             } else {
                 dirLock.beGone()
-                val roundedCorners = when {
-                    isListViewType -> ROUNDED_CORNERS_SMALL
-                    folderStyle == FOLDER_STYLE_SQUARE -> ROUNDED_CORNERS_NONE
-                    else -> ROUNDED_CORNERS_BIG
-                }
-
-                dirThumbnail.setBackgroundResource(
-                    when (roundedCorners) {
-                        ROUNDED_CORNERS_SMALL -> R.drawable.placeholder_rounded_small
-                        ROUNDED_CORNERS_BIG -> R.drawable.placeholder_rounded_big
-                        else -> R.drawable.placeholder_square
-                    }
-                )
-
                 activity.loadImage(
                     type = thumbnailType,
                     path = directory.tmb,
@@ -899,52 +1052,53 @@ class DirectoryAdapter(
                     horizontalScroll = scrollHorizontally,
                     animateGifs = animateGifs,
                     cropThumbnails = cropThumbnails,
-                    roundCorners = roundedCorners,
+                    roundCorners = roundedCornersMode,
                     signature = directory.getKey(),
+                    requestManager = glideRequestManager,
+                    thumbnailSizePx = bucketSizePx,
+                    placeholder = placeholderDrawable,
                     onError = {
                         dirThumbnail.scaleType = ImageView.ScaleType.CENTER
-                        dirThumbnail.setImageDrawable(AppCompatResources.getDrawable(activity, R.drawable.ic_vector_warning_colored))
+                        dirThumbnail.setImageDrawable(warningDrawable)
                     }
                 )
             }
+        }
+    }
 
+    private fun bindDirectoryMetaText(itemBinding: DirectoryItemBinding, directory: Directory) {
+        itemBinding.apply {
+            dirPath?.text = "${directory.path.substringBeforeLast("/")}/"
             dirPin.beVisibleIf(pinnedFolders.contains(directory.path))
-            dirLocation.beVisibleIf(directory.location != LOCATION_INTERNAL)
-            if (dirLocation.isVisible()) {
-                dirLocation.setImageResource(if (directory.location == LOCATION_SD) org.fossify.commons.R.drawable.ic_sd_card_vector else org.fossify.commons.R.drawable.ic_usb_vector)
+            val isNotInternal = directory.location != LOCATION_INTERNAL
+            dirLocation.beVisibleIf(isNotInternal)
+            if (isNotInternal) {
+                dirLocation.setImageResource(
+                    if (directory.location == LOCATION_SD) {
+                        org.fossify.commons.R.drawable.ic_sd_card_vector
+                    } else {
+                        org.fossify.commons.R.drawable.ic_usb_vector
+                    }
+                )
             }
 
             photoCnt.text = directory.subfoldersMediaCount.toString()
             photoCnt.beVisibleIf(showMediaCount == FOLDER_MEDIA_CNT_LINE)
 
-            if (limitFolderTitle) {
-                dirName.setSingleLine()
-                dirName.ellipsize = TextUtils.TruncateAt.MIDDLE
-            }
-
             var nameCount = directory.name
             if (showMediaCount == FOLDER_MEDIA_CNT_BRACKETS) {
                 nameCount += " (${directory.subfoldersMediaCount})"
             }
-
-            if (groupDirectSubfolders) {
-                if (directory.subfoldersCount > 1) {
-                    nameCount += " [${directory.subfoldersCount}]"
-                }
+            if (groupDirectSubfolders && directory.subfoldersCount > 1) {
+                nameCount += " [${directory.subfoldersCount}]"
             }
-
             dirName.text = nameCount
+        }
+    }
 
-            if (isListViewType || folderStyle == FOLDER_STYLE_ROUNDED_CORNERS) {
-                photoCnt.setTextColor(textColor)
-                dirName.setTextColor(textColor)
-                dirLocation.applyColorFilter(textColor)
-            }
-
+    private fun bindDragHandle(itemBinding: DirectoryItemBinding, holder: ViewHolder) {
+        itemBinding.apply {
             if (isListViewType) {
-                dirPath?.setTextColor(textColor)
-                dirPin.applyColorFilter(textColor)
-                dirLocation.applyColorFilter(textColor)
                 dirDragHandle.beVisibleIf(isDragAndDropping)
             } else {
                 dirDragHandleWrapper?.beVisibleIf(isDragAndDropping)
@@ -952,12 +1106,14 @@ class DirectoryAdapter(
 
             if (isDragAndDropping) {
                 dirDragHandle.applyColorFilter(textColor)
-                dirDragHandle.setOnTouchListener { v, event ->
+                dirDragHandle.setOnTouchListener { _, event ->
                     if (event.action == MotionEvent.ACTION_DOWN) {
                         startReorderDragListener?.requestDrag(holder)
                     }
                     false
                 }
+            } else {
+                dirDragHandle.setOnTouchListener(null)
             }
         }
     }
@@ -973,6 +1129,8 @@ class DirectoryAdapter(
             }
         }
 
+        diffGeneration.incrementAndGet()
+        rebuildKeyIndex()
         notifyItemMoved(fromPosition, toPosition)
     }
 
@@ -984,13 +1142,6 @@ class DirectoryAdapter(
         swipeRefreshLayout?.isEnabled = activity.config.enablePullToRefresh
     }
 
-    override fun onChange(position: Int) = dirs.getOrNull(position)?.getBubbleText(directorySorting, activity, dateFormat, timeFormat) ?: ""
-
-    private fun bindItem(view: View): DirectoryItemBinding {
-        return when {
-            isListViewType -> DirectoryItemListBinding.bind(view).toItemBinding()
-            folderStyle == FOLDER_STYLE_SQUARE -> DirectoryItemGridSquareBinding.bind(view).toItemBinding()
-            else -> DirectoryItemGridRoundedCornersBinding.bind(view).toItemBinding()
-        }
-    }
+    override fun onChange(position: Int) =
+        dirs.getOrNull(position)?.getBubbleText(directorySorting, activity, dateFormat, timeFormat) ?: ""
 }

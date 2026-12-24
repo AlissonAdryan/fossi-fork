@@ -26,6 +26,13 @@
         android:visibility="gone"
         tools:visibility="visible" />
 
+    <SurfaceView
+        android:id="@+id/video_surface"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_centerInParent="true"
+        android:visibility="gone" />
+
     <ImageView
         android:id="@+id/video_preview"
         android:layout_width="match_parent"
@@ -36,11 +43,11 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent">
 
-        <TextureView
-            android:id="@+id/video_surface"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_centerInParent="true" />
+        <View
+            android:id="@+id/video_gesture_target"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:layout_gravity="center" />
 
     </com.alexvasilkov.gestures.GestureFrameLayout>
 

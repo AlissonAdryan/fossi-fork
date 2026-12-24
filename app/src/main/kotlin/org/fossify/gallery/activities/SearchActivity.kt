@@ -4,22 +4,58 @@ import android.content.Intent
 import android.os.Bundle
 import android.view.ViewGroup
 import android.widget.RelativeLayout
+import androidx.lifecycle.lifecycleScope
+import androidx.paging.LoadState
+import androidx.paging.Pager
+import androidx.paging.PagingConfig
+import androidx.paging.PagingData
+import androidx.paging.insertSeparators
+import androidx.paging.map
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.qtalk.recyclerviewfastscroller.RecyclerViewFastScroller
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.fossify.commons.extensions.*
+import org.fossify.commons.helpers.IS_FROM_GALLERY
 import org.fossify.commons.helpers.VIEW_TYPE_GRID
-import org.fossify.commons.helpers.ensureBackgroundThread
 import org.fossify.commons.models.FileDirItem
 import org.fossify.commons.views.MyGridLayoutManager
 import org.fossify.gallery.R
 import org.fossify.gallery.adapters.MediaAdapter
-import org.fossify.gallery.asynctasks.GetMediaAsynctask
 import org.fossify.gallery.databinding.ActivitySearchBinding
 import org.fossify.gallery.extensions.*
+import org.fossify.gallery.helpers.GROUP_BY_NONE
+import org.fossify.gallery.helpers.GalleryDispatchers
+import org.fossify.gallery.helpers.GlideScrollThrottleListener
 import org.fossify.gallery.helpers.GridSpacingItemDecoration
-import org.fossify.gallery.helpers.MediaFetcher
+import org.fossify.gallery.helpers.GridThumbnailPreloader
+import org.fossify.gallery.helpers.MediaPagingQueryBuilder
+import org.fossify.gallery.helpers.MediaQuerySpec
+import org.fossify.gallery.helpers.MediaSearchQueryBuilder
+import org.fossify.gallery.helpers.MediaSeparatorMapper
+import org.fossify.gallery.helpers.MediaSyncEngine
+import org.fossify.gallery.helpers.PAGING_MAX_SIZE
+import org.fossify.gallery.helpers.PAGING_PAGE_SIZE
+import org.fossify.gallery.helpers.PAGING_PREFETCH_DISTANCE
 import org.fossify.gallery.helpers.PATH
+import org.fossify.gallery.helpers.RECYCLE_BIN
+import org.fossify.gallery.helpers.SEARCH_DEBOUNCE_MS
+import org.fossify.gallery.helpers.SEARCH_QUERY
 import org.fossify.gallery.helpers.SHOW_ALL
+import org.fossify.gallery.helpers.SqlQuerySpec
 import org.fossify.gallery.helpers.VIDEO_PLAYER_APP
 import org.fossify.gallery.helpers.VIDEO_PLAYER_SYSTEM
 import org.fossify.gallery.interfaces.MediaOperationsListener
@@ -28,12 +64,16 @@ import org.fossify.gallery.models.ThumbnailItem
 import java.io.File
 
 class SearchActivity : SimpleActivity(), MediaOperationsListener {
-    override var isSearchBarEnabled = true
-    
-    private var mLastSearchedText = ""
+    companion object {
+        private const val GRID_ITEM_VIEW_CACHE_SIZE = 12
+    }
 
-    private var mCurrAsyncTask: GetMediaAsynctask? = null
-    private var mAllMedia = ArrayList<ThumbnailItem>()
+    override var isSearchBarEnabled = true
+
+    private val searchQueryFlow = MutableStateFlow("")
+    private val refreshTrigger = MutableStateFlow(0L)
+    private var mScrollThrottleListener: GlideScrollThrottleListener? = null
+    private var mThumbnailPreloader: GridThumbnailPreloader? = null
 
     private val binding by viewBinding(ActivitySearchBinding::inflate)
 
@@ -46,18 +86,64 @@ class SearchActivity : SimpleActivity(), MediaOperationsListener {
             padBottomImeAndSystem = listOf(binding.searchGrid)
         )
         binding.searchEmptyTextPlaceholder.setTextColor(getProperTextColor())
-        getAllMedia()
+        configureRecyclerView()
+        setupPagingAdapter()
         binding.searchFastscroller.updateColors(getProperPrimaryColor())
+        observeSearchQueries()
+        triggerIncrementalSync()
+    }
+
+    private fun configureRecyclerView() {
+        binding.searchGrid.apply {
+            setHasFixedSize(true)
+            setItemViewCacheSize(GRID_ITEM_VIEW_CACHE_SIZE)
+            recycledViewPool.setMaxRecycledViews(
+                MediaAdapter.ITEM_MEDIUM_PHOTO,
+                MediaAdapter.MAX_RECYCLED_PHOTO_VIEWS
+            )
+            recycledViewPool.setMaxRecycledViews(
+                MediaAdapter.ITEM_MEDIUM_VIDEO_PORTRAIT,
+                MediaAdapter.MAX_RECYCLED_VIDEO_VIEWS
+            )
+        }
+    }
+
+    private fun setupPagingAdapter() {
+        val adapter = MediaAdapter(
+            activity = this,
+            media = ArrayList(),
+            listener = this,
+            isAGetIntent = false,
+            allowMultiplePicks = false,
+            path = "",
+            recyclerView = binding.searchGrid,
+            usePaging = true
+        ) {
+            if (it is Medium) {
+                itemClicked(it.path)
+            }
+        }
+        adapter.addLoadStateListener { loadStates ->
+            if (loadStates.refresh is LoadState.NotLoading) {
+                val isEmpty = adapter.itemCount == 0
+                if (isEmpty) {
+                    binding.searchEmptyTextPlaceholder.text = getString(org.fossify.commons.R.string.no_items_found)
+                    binding.searchEmptyTextPlaceholder.beVisible()
+                } else {
+                    binding.searchEmptyTextPlaceholder.beGone()
+                }
+            }
+        }
+        binding.searchGrid.adapter = adapter
+        attachScrollOptimizations(adapter)
+        setupLayoutManager()
+        handleGridSpacing(adapter)
+        setupScrollDirection()
     }
 
     override fun onResume() {
         super.onResume()
         updateMenuColors()
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        mCurrAsyncTask?.stopFetching()
     }
 
     private fun setupOptionsMenu() {
@@ -77,8 +163,7 @@ class SearchActivity : SimpleActivity(), MediaOperationsListener {
         }
 
         binding.searchMenu.onSearchTextChangedListener = { text ->
-            mLastSearchedText = text
-            textChanged(text)
+            searchQueryFlow.value = text
         }
 
         binding.searchMenu.requireToolbar().setOnMenuItemClickListener { menuItem ->
@@ -94,62 +179,235 @@ class SearchActivity : SimpleActivity(), MediaOperationsListener {
         binding.searchMenu.updateColors()
     }
 
-    private fun textChanged(text: String) {
-        ensureBackgroundThread {
-            try {
-                val filtered = mAllMedia.filter { it is Medium && it.name.contains(text, true) } as ArrayList
-                filtered.sortBy { it is Medium && !it.name.startsWith(text, true) }
-                val grouped = MediaFetcher(applicationContext).groupMedia(filtered as ArrayList<Medium>, "")
-                runOnUiThread {
-                    if (grouped.isEmpty()) {
-                        binding.searchEmptyTextPlaceholder.text = getString(org.fossify.commons.R.string.no_items_found)
-                        binding.searchEmptyTextPlaceholder.beVisible()
-                    } else {
-                        binding.searchEmptyTextPlaceholder.beGone()
-                    }
-
-                    handleGridSpacing(grouped)
-                    getMediaAdapter()?.updateMedia(grouped)
+    @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
+    private fun observeSearchQueries() {
+        lifecycleScope.launch {
+            combine(
+                searchQueryFlow.debounce(SEARCH_DEBOUNCE_MS).distinctUntilChanged(),
+                refreshTrigger
+            ) { query, _ -> query }
+                .flatMapLatest { query -> buildSearchPagingFlow(query) }
+                .collectLatest { pagingData ->
+                    getMediaAdapter()?.submitPagingData(pagingData)
                 }
-            } catch (ignored: Exception) {
-            }
         }
     }
 
-    private fun setupAdapter() {
-        val currAdapter = binding.searchGrid.adapter
-        if (currAdapter == null) {
-            MediaAdapter(this, mAllMedia, this, false, false, "", binding.searchGrid) {
-                if (it is Medium) {
-                    itemClicked(it.path)
+    private data class ResolvedSearchQuery(
+        val sqlSpec: SqlQuerySpec,
+        val totalCount: Int,
+        val effectiveGrouping: Int,
+        val sectionCounts: Map<String, Int>
+    )
+
+    private fun buildSearchPagingFlow(rawQuery: String): Flow<PagingData<ThumbnailItem>> = flow {
+        val resolved = withContext(GalleryDispatchers.ioMediaStore) {
+            resolveSearchQuery(rawQuery)
+        }
+        getMediaAdapter()?.setTotalMediaCount(resolved.totalCount)
+        val mapper = MediaSeparatorMapper.fromContext(
+            context = applicationContext,
+            grouping = resolved.effectiveGrouping,
+            sectionCounts = resolved.sectionCounts
+        )
+        val pagingFlow = Pager(
+            config = PagingConfig(
+                pageSize = PAGING_PAGE_SIZE,
+                prefetchDistance = PAGING_PREFETCH_DISTANCE,
+                maxSize = PAGING_MAX_SIZE,
+                enablePlaceholders = true
+            )
+        ) {
+            mediaDB.getMediaPagingSource(resolved.sqlSpec.toSupportQuery())
+        }.flow.map { pagingData ->
+            val mapped = pagingData.map<Medium, ThumbnailItem> { it }
+            if (mapper.isGroupingEnabled) {
+                mapped.insertSeparators { before, after ->
+                    mapper.separatorBetween(before as? Medium, after as? Medium)
                 }
-            }.apply {
-                binding.searchGrid.adapter = this
+            } else {
+                mapped
             }
-            setupLayoutManager()
-            handleGridSpacing(mAllMedia)
-        } else if (mLastSearchedText.isEmpty()) {
-            (currAdapter as MediaAdapter).updateMedia(mAllMedia)
-            handleGridSpacing(mAllMedia)
+        }
+        emitAll(pagingFlow)
+    }
+
+    private fun resolveSearchQuery(rawQuery: String): ResolvedSearchQuery {
+        val trimmed = rawQuery.trim()
+        val filterMedia = config.filterMedia
+        val showHidden = config.shouldShowHidden
+        val sorting = config.getFolderSorting(SHOW_ALL)
+        val rawGrouping = config.getFolderGrouping(SHOW_ALL)
+        val effectiveGrouping = MediaPagingQueryBuilder.resolveEffectiveGrouping(
+            rawGrouping,
+            config.scrollHorizontally
+        )
+        val blocked = resolveBlockedParentPaths(includeProtected = true)
+
+        if (trimmed.isEmpty()) {
+            val mediaSpec = MediaQuerySpec(
+                path = "",
+                showAll = true,
+                allowedTypeMask = filterMedia,
+                showHidden = showHidden,
+                sorting = sorting,
+                grouping = effectiveGrouping,
+                scrollHorizontally = config.scrollHorizontally,
+                blockedParentPaths = blocked
+            )
+            val pagedSql = MediaPagingQueryBuilder.buildPagedSql(mediaSpec)
+            val total = safeCountMedia(pagedSql)
+            val counts = loadSectionCounts(mediaSpec)
+            return ResolvedSearchQuery(pagedSql, total, effectiveGrouping, counts)
+        }
+
+        val orderArgs = ArrayList<Any>()
+        val customOrderBy = if (effectiveGrouping and GROUP_BY_NONE == 0) {
+            MediaPagingQueryBuilder.buildOrderByClause(sorting, effectiveGrouping, 0L, orderArgs)
         } else {
-            textChanged(mLastSearchedText)
+            null
         }
-
-        setupScrollDirection()
+        val (sqlSpec, total) = resolveSmartSearchSql(
+            query = trimmed,
+            filterMedia = filterMedia,
+            showHidden = showHidden,
+            blocked = blocked,
+            customOrderBy = customOrderBy,
+            customOrderByArgs = orderArgs
+        )
+        return ResolvedSearchQuery(sqlSpec, total, effectiveGrouping, emptyMap())
     }
 
-    private fun handleGridSpacing(media: ArrayList<ThumbnailItem>) {
-        val viewType = config.getFolderViewType(SHOW_ALL)
-        if (viewType == VIEW_TYPE_GRID) {
-            if (binding.searchGrid.itemDecorationCount > 0) {
-                binding.searchGrid.removeItemDecorationAt(0)
+    private fun resolveSmartSearchSql(
+        query: String,
+        filterMedia: Int,
+        showHidden: Boolean,
+        blocked: List<String>,
+        customOrderBy: String?,
+        customOrderByArgs: List<Any>
+    ): Pair<SqlQuerySpec, Int> {
+        val parsed = MediaSearchQueryBuilder.parseQuery(query)
+        val primary = MediaSearchQueryBuilder.buildPrimarySql(
+            parsed = parsed,
+            parentPath = null,
+            allowedTypeMask = filterMedia,
+            showHidden = showHidden,
+            limit = null,
+            blockedParentPaths = blocked,
+            customOrderBy = customOrderBy,
+            customOrderByArgs = customOrderByArgs
+        )
+        val primaryCount = safeCountMedia(primary)
+        if (primaryCount > 0) {
+            return primary to primaryCount
+        }
+        val fallback = MediaSearchQueryBuilder.buildLikeFallbackSql(
+            parsed = parsed,
+            parentPath = null,
+            allowedTypeMask = filterMedia,
+            showHidden = showHidden,
+            limit = null,
+            blockedParentPaths = blocked,
+            customOrderBy = customOrderBy,
+            customOrderByArgs = customOrderByArgs
+        ) ?: return primary to 0
+        return fallback to safeCountMedia(fallback)
+    }
+
+    private fun safeCountMedia(spec: SqlQuerySpec): Int {
+        return try {
+            mediaDB.countMediaRaw(MediaPagingQueryBuilder.buildCountSql(spec).toSupportQuery())
+        } catch (_: Exception) {
+            0
+        }
+    }
+
+    private fun loadSectionCounts(spec: MediaQuerySpec): Map<String, Int> {
+        val countSql = MediaPagingQueryBuilder.buildSectionCountsSql(spec) ?: return emptyMap()
+        return try {
+            mediaDB.getSectionCountsRaw(countSql.toSupportQuery())
+                .associate { it.sectionKey to it.itemCount }
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private fun triggerIncrementalSync() {
+        GalleryDispatchers.appScope.launch(GalleryDispatchers.ioMediaStore) {
+            if (MediaSyncEngine.syncIncremental(applicationContext).changed) {
+                refreshTrigger.value += 1L
+            }
+        }
+    }
+
+    private fun attachScrollOptimizations(adapter: MediaAdapter) {
+        mScrollThrottleListener?.let { binding.searchGrid.removeOnScrollListener(it) }
+        mThumbnailPreloader?.let { binding.searchGrid.removeOnScrollListener(it) }
+
+        val throttle = GlideScrollThrottleListener(adapter.glideRequestManager)
+        val preloader = GridThumbnailPreloader(
+            requestManager = adapter.glideRequestManager,
+            throttleListener = throttle,
+            itemCountProvider = { adapter.itemCount },
+            modelProvider = adapter::getPreloadModel,
+            optionsProvider = adapter::getPreloadOptions,
+            bucketSizeProvider = { adapter.bucketSizePx },
+            signatureProvider = adapter::getPreloadSignature
+        )
+        mScrollThrottleListener = throttle
+        mThumbnailPreloader = preloader
+        binding.searchGrid.addOnScrollListener(throttle)
+        binding.searchGrid.addOnScrollListener(preloader)
+        binding.searchFastscroller.setHandleStateListener(object : RecyclerViewFastScroller.HandleStateListener {
+            override fun onEngaged() {
+                throttle.setFastScrolling(true)
             }
 
-            val spanCount = config.mediaColumnCnt
-            val spacing = config.thumbnailSpacing
-            val decoration = GridSpacingItemDecoration(spanCount, spacing, config.scrollHorizontally, config.fileRoundedCorners, media, true)
-            binding.searchGrid.addItemDecoration(decoration)
+            override fun onDragged(offset: Float, postion: Int) = Unit
+
+            override fun onReleased() {
+                throttle.setFastScrolling(false)
+            }
+        })
+    }
+
+    private fun handleGridSpacing(adapter: MediaAdapter) {
+        val viewType = config.getFolderViewType(SHOW_ALL)
+        if (viewType != VIEW_TYPE_GRID) {
+            return
         }
+        val spanCount = config.mediaColumnCnt
+        val spacing = config.thumbnailSpacing
+        val scrollHorizontally = config.scrollHorizontally
+        val addSideSpacing = config.fileRoundedCorners
+        val effectiveGrouping = MediaPagingQueryBuilder.resolveEffectiveGrouping(
+            config.getFolderGrouping(SHOW_ALL),
+            scrollHorizontally
+        )
+        val useGridPosition = effectiveGrouping and GROUP_BY_NONE == 0
+        val currentDecoration = if (binding.searchGrid.itemDecorationCount > 0) {
+            binding.searchGrid.getItemDecorationAt(0) as? GridSpacingItemDecoration
+        } else {
+            null
+        }
+        if (currentDecoration != null &&
+            currentDecoration.hasSameConfig(spanCount, spacing, scrollHorizontally, addSideSpacing, useGridPosition)
+        ) {
+            currentDecoration.itemProvider = adapter::peekItem
+            return
+        }
+        if (currentDecoration != null) {
+            binding.searchGrid.removeItemDecoration(currentDecoration)
+        }
+        val decoration = GridSpacingItemDecoration(
+            spanCount = spanCount,
+            spacing = spacing,
+            isScrollingHorizontally = scrollHorizontally,
+            addSideSpacing = addSideSpacing,
+            useGridPosition = useGridPosition,
+            itemProvider = adapter::peekItem
+        )
+        binding.searchGrid.addItemDecoration(decoration)
     }
 
     private fun getMediaAdapter() = binding.searchGrid.adapter as? MediaAdapter
@@ -175,7 +433,9 @@ class SearchActivity : SimpleActivity(), MediaOperationsListener {
     private fun openInViewPager(path: String) {
         Intent(this, ViewPagerActivity::class.java).apply {
             putExtra(PATH, path)
-            putExtra(SHOW_ALL, false)
+            putExtra(SHOW_ALL, true)
+            putExtra(SEARCH_QUERY, binding.searchMenu.getCurrentQuery())
+            putExtra(IS_FROM_GALLERY, true)
             startActivity(this)
         }
     }
@@ -193,10 +453,16 @@ class SearchActivity : SimpleActivity(), MediaOperationsListener {
         val layoutManager = binding.searchGrid.layoutManager as MyGridLayoutManager
         if (config.scrollHorizontally) {
             layoutManager.orientation = RecyclerView.HORIZONTAL
-            binding.searchGrid.layoutParams = RelativeLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            binding.searchGrid.layoutParams = RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
         } else {
             layoutManager.orientation = RecyclerView.VERTICAL
-            binding.searchGrid.layoutParams = RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            binding.searchGrid.layoutParams = RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
         }
 
         layoutManager.spanCount = config.mediaColumnCnt
@@ -224,32 +490,9 @@ class SearchActivity : SimpleActivity(), MediaOperationsListener {
         binding.searchFastscroller.setScrollVertically(!scrollHorizontally)
     }
 
-    private fun getAllMedia() {
-        getCachedMedia("") {
-            if (it.isNotEmpty()) {
-                mAllMedia = it.clone() as ArrayList<ThumbnailItem>
-            }
-            runOnUiThread {
-                setupAdapter()
-            }
-            startAsyncTask(false)
-        }
-    }
-
-    private fun startAsyncTask(updateItems: Boolean) {
-        mCurrAsyncTask?.stopFetching()
-        mCurrAsyncTask = GetMediaAsynctask(applicationContext, "", showAll = true) {
-            mAllMedia = it.clone() as ArrayList<ThumbnailItem>
-            if (updateItems) {
-                textChanged(mLastSearchedText)
-            }
-        }
-
-        mCurrAsyncTask!!.execute()
-    }
-
     override fun refreshItems() {
-        startAsyncTask(true)
+        triggerIncrementalSync()
+        refreshTrigger.value += 1L
     }
 
     override fun tryDeleteFiles(fileDirItems: ArrayList<FileDirItem>, skipRecycleBin: Boolean) {
@@ -259,7 +502,11 @@ class SearchActivity : SimpleActivity(), MediaOperationsListener {
         }
 
         if (config.useRecycleBin && !skipRecycleBin && !filtered.first().path.startsWith(recycleBinPath)) {
-            val movingItems = resources.getQuantityString(org.fossify.commons.R.plurals.moving_items_into_bin, filtered.size, filtered.size)
+            val movingItems = resources.getQuantityString(
+                org.fossify.commons.R.plurals.moving_items_into_bin,
+                filtered.size,
+                filtered.size
+            )
             toast(movingItems)
 
             movePathsInRecycleBin(filtered.map { it.path } as ArrayList<String>) {
@@ -270,33 +517,40 @@ class SearchActivity : SimpleActivity(), MediaOperationsListener {
                 }
             }
         } else {
-            val deletingItems = resources.getQuantityString(org.fossify.commons.R.plurals.deleting_items, filtered.size, filtered.size)
+            val deletingItems = resources.getQuantityString(
+                org.fossify.commons.R.plurals.deleting_items,
+                filtered.size,
+                filtered.size
+            )
             toast(deletingItems)
-            deleteFilteredFiles(filtered)
+            deleteFilteredFiles(filtered, skipRecycleBin)
         }
     }
 
-    private fun deleteFilteredFiles(filtered: ArrayList<FileDirItem>) {
+    private fun deleteFilteredFiles(filtered: ArrayList<FileDirItem>, skipRecycleBin: Boolean = false) {
         deleteFiles(filtered) {
             if (!it) {
                 toast(org.fossify.commons.R.string.unknown_error_occurred)
                 return@deleteFiles
             }
 
-            mAllMedia.removeAll { filtered.map { it.path }.contains((it as? Medium)?.path) }
-
-            ensureBackgroundThread {
+            GalleryDispatchers.appScope.launch(GalleryDispatchers.dbWrite) {
                 val useRecycleBin = config.useRecycleBin
-                filtered.forEach {
-                    if (it.path.startsWith(recycleBinPath) || !useRecycleBin) {
-                        deleteDBPath(it.path)
+                val binDir = recycleBinPath
+                val pathsToDelete = filtered
+                    .filter { item -> item.path.startsWith(binDir) || !useRecycleBin || skipRecycleBin }
+                    .map { item -> item.path.replaceFirst(binDir, RECYCLE_BIN) }
+                if (pathsToDelete.isNotEmpty()) {
+                    try {
+                        mediaDB.deleteMediaByPathsBatched(pathsToDelete)
+                    } catch (_: Exception) {
                     }
                 }
             }
         }
     }
 
-    override fun selectedPaths(paths: ArrayList<String>) {}
+    override fun selectedPaths(paths: ArrayList<String>) = Unit
 
-    override fun updateMediaGridDecoration(media: ArrayList<ThumbnailItem>) {}
+    override fun updateMediaGridDecoration(media: ArrayList<ThumbnailItem>) = Unit
 }

@@ -3,16 +3,26 @@ package org.fossify.gallery.adapters
 import android.content.Intent
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Icon
+import android.util.SparseIntArray
 import android.view.Menu
-import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.Toast
 import androidx.appcompat.content.res.AppCompatResources
-import androidx.core.view.allViews
+import androidx.core.content.ContextCompat
+import androidx.paging.AsyncPagingDataDiffer
+import androidx.paging.CombinedLoadStates
+import androidx.paging.PagingData
+import androidx.recyclerview.widget.AdapterListUpdateCallback
+import androidx.recyclerview.widget.DiffUtil
 import com.bumptech.glide.Glide
+import com.bumptech.glide.RequestManager
 import com.qtalk.recyclerviewfastscroller.RecyclerViewFastScroller
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.fossify.commons.activities.BaseSimpleActivity
 import org.fossify.commons.adapters.MyRecyclerViewAdapter
 import org.fossify.commons.dialogs.PropertiesDialog
@@ -25,7 +35,6 @@ import org.fossify.commons.extensions.beVisibleIf
 import org.fossify.commons.extensions.convertToBitmap
 import org.fossify.commons.extensions.formatSize
 import org.fossify.commons.extensions.getFilenameFromPath
-import org.fossify.commons.extensions.getFormattedDuration
 import org.fossify.commons.extensions.getOTGPublicPath
 import org.fossify.commons.extensions.getParentPath
 import org.fossify.commons.extensions.getTimeFormat
@@ -78,6 +87,10 @@ import org.fossify.gallery.extensions.tryCopyMoveFilesTo
 import org.fossify.gallery.extensions.updateDBMediaPath
 import org.fossify.gallery.extensions.updateFavorite
 import org.fossify.gallery.extensions.updateFavoritePaths
+import org.fossify.gallery.glide.MediaThumbnailModel
+import org.fossify.gallery.glide.ThumbnailRequestFactory
+import org.fossify.gallery.helpers.DurationFormatCache
+import org.fossify.gallery.helpers.GalleryDispatchers
 import org.fossify.gallery.helpers.PATH
 import org.fossify.gallery.helpers.RECYCLE_BIN
 import org.fossify.gallery.helpers.ROUNDED_CORNERS_BIG
@@ -88,11 +101,14 @@ import org.fossify.gallery.helpers.SHOW_FAVORITES
 import org.fossify.gallery.helpers.SHOW_RECYCLE_BIN
 import org.fossify.gallery.helpers.TYPE_GIFS
 import org.fossify.gallery.helpers.TYPE_RAWS
+import org.fossify.gallery.helpers.applyGpuRoundedCorners
 import org.fossify.gallery.interfaces.MediaOperationsListener
 import org.fossify.gallery.models.Medium
 import org.fossify.gallery.models.ThumbnailItem
 import org.fossify.gallery.models.ThumbnailSection
+import java.util.concurrent.atomic.AtomicLong
 
+@Suppress("LongParameterList")
 class MediaAdapter(
     activity: BaseSimpleActivity,
     var media: ArrayList<ThumbnailItem>,
@@ -101,33 +117,146 @@ class MediaAdapter(
     val allowMultiplePicks: Boolean,
     val path: String,
     recyclerView: MyRecyclerView,
+    val usePaging: Boolean = false,
     itemClick: (Any) -> Unit
 ) : MyRecyclerViewAdapter(activity, recyclerView, itemClick),
     RecyclerViewFastScroller.OnPopupTextUpdate {
 
-    private val ITEM_SECTION = 0
-    private val ITEM_MEDIUM_VIDEO_PORTRAIT = 1
-    private val ITEM_MEDIUM_PHOTO = 2
-
     private val config = activity.config
     private val viewType = config.getFolderViewType(if (config.showAll) SHOW_ALL else path)
     private val isListViewType = viewType == VIEW_TYPE_LIST
-    private var rotatedImagePaths = ArrayList<String>()
-    private var currentMediaHash = media.hashCode()
+    private val rotatedImagePaths = HashSet<String>()
     private val hasOTGConnected = activity.hasOTGConnected()
+    private val keyToPosition = SparseIntArray()
+    private val diffGeneration = AtomicLong(0L)
+    private val selectedMediaByKey = HashMap<Int, Medium>()
+    private var selectableItemCount = 0
+    private var totalPagedMediaCount = 0
+    private val pagingDiffer: AsyncPagingDataDiffer<ThumbnailItem>? = if (usePaging) {
+        AsyncPagingDataDiffer(
+            diffCallback = ThumbnailItemDiffCallback,
+            updateCallback = AdapterListUpdateCallback(this),
+            workerDispatcher = GalleryDispatchers.cpuCompute
+        )
+    } else {
+        null
+    }
+
+    val glideRequestManager: RequestManager = Glide.with(activity)
+    private val placeholderDrawable = ColorDrawable(
+        ContextCompat.getColor(activity, org.fossify.commons.R.color.md_grey_black)
+    )
+    private val warningDrawable by lazy {
+        AppCompatResources.getDrawable(activity, R.drawable.ic_vector_warning_colored)
+    }
 
     private var scrollHorizontally = config.scrollHorizontally
     private var animateGifs = config.animateGifs
     private var cropThumbnails = config.cropThumbnails
     private var displayFilenames = config.displayFileNames
     private var showFileTypes = config.showThumbnailFileTypes
+    private var markFavoriteItems = config.markFavoriteItems
+    private var showVideoDurationConfig = config.showThumbnailVideoDuration
+    private var fileRoundedCorners = config.fileRoundedCorners
+    private var itemPaddingPx = if (config.thumbnailSpacing <= 1) config.thumbnailSpacing else 0
+    private var roundedCornersMode = computeRoundedCornersMode()
+    private var roundedCornerRadiusPx = computeCornerRadiusPx(roundedCornersMode)
+    val bucketSizePx: Int = computeBucketSizePx()
 
     var sorting = config.getFolderSorting(if (config.showAll) SHOW_ALL else path)
     var dateFormat = config.dateFormat
     var timeFormat = activity.getTimeFormat()
 
     init {
+        if (!usePaging) {
+            rebuildKeyIndex()
+        }
         setupDragListener(true)
+    }
+
+    private fun getItemForBind(position: Int): ThumbnailItem? {
+        return if (usePaging) pagingDiffer?.getItem(position) else media.getOrNull(position)
+    }
+
+    fun peekItem(position: Int): ThumbnailItem? {
+        return if (usePaging) pagingDiffer?.peek(position) else media.getOrNull(position)
+    }
+
+    fun firstLoadedMedium(): Medium? {
+        val items = if (usePaging) pagingDiffer?.snapshot()?.items.orEmpty() else media
+        return items.firstOrNull { it is Medium } as? Medium
+    }
+
+    suspend fun submitPagingData(pagingData: PagingData<ThumbnailItem>) {
+        pagingDiffer?.submitData(pagingData)
+    }
+
+    fun addLoadStateListener(listener: (CombinedLoadStates) -> Unit) {
+        pagingDiffer?.addLoadStateListener(listener)
+    }
+
+    fun setTotalMediaCount(count: Int) {
+        totalPagedMediaCount = count.coerceAtLeast(0)
+    }
+
+    private fun computeRoundedCornersMode(): Int = when {
+        isListViewType -> ROUNDED_CORNERS_SMALL
+        fileRoundedCorners -> ROUNDED_CORNERS_BIG
+        else -> ROUNDED_CORNERS_NONE
+    }
+
+    private fun computeCornerRadiusPx(mode: Int): Float = when (mode) {
+        ROUNDED_CORNERS_SMALL -> resources.getDimension(org.fossify.commons.R.dimen.rounded_corner_radius_small)
+        ROUNDED_CORNERS_BIG -> resources.getDimension(org.fossify.commons.R.dimen.rounded_corner_radius_big)
+        else -> 0f
+    }
+
+    private fun computeBucketSizePx(): Int {
+        val spanCount = if (isListViewType) 1 else config.mediaColumnCnt
+        return ThumbnailRequestFactory.computeBucketSize(resources.displayMetrics.widthPixels, spanCount)
+    }
+
+    private fun rebuildKeyIndex() {
+        keyToPosition.clear()
+        var count = 0
+        for (i in 0 until media.size) {
+            val medium = media[i] as? Medium ?: continue
+            keyToPosition.put(medium.path.hashCode(), i)
+            count++
+        }
+        selectableItemCount = count
+    }
+
+    fun getPreloadModel(position: Int): Any? {
+        val medium = peekItem(position) as? Medium ?: return null
+        val pathToLoad = if (hasOTGConnected && activity.isPathOnOTG(medium.path)) {
+            medium.path.getOTGPublicPath(activity)
+        } else {
+            medium.path
+        }
+        return if (ThumbnailRequestFactory.shouldUseMediaStoreThumbnail(medium.mediaStoreId, medium.type, pathToLoad)) {
+            MediaThumbnailModel(medium.mediaStoreId, pathToLoad, medium.type)
+        } else {
+            pathToLoad
+        }
+    }
+
+    fun getPreloadSignature(position: Int) =
+        (peekItem(position) as? Medium)?.let { com.bumptech.glide.signature.ObjectKey(it.getKey()) }
+
+    fun getPreloadOptions() = ThumbnailRequestFactory.buildOptions(
+        cropThumbnails = cropThumbnails,
+        needsAlpha = false,
+        bucketSizePx = bucketSizePx,
+        placeholder = placeholderDrawable
+    )
+
+    companion object {
+        const val ITEM_SECTION = 0
+        const val ITEM_MEDIUM_VIDEO_PORTRAIT = 1
+        const val ITEM_MEDIUM_PHOTO = 2
+        const val MAX_RECYCLED_PHOTO_VIEWS = 40
+        const val MAX_RECYCLED_VIDEO_VIEWS = 20
     }
 
     override fun getActionMenuId() = R.menu.cab_media
@@ -150,34 +279,160 @@ class MediaAdapter(
                 }
             }
         }
-        return createViewHolder(binding.root)
+
+        val root = binding.root
+        if (binding is ThumbnailSectionBinding) {
+            binding.thumbnailSection.setTextColor(textColor)
+            root.setTag(R.id.tag_section_binding, binding)
+        } else {
+            val itemBinding = when (binding) {
+                is PhotoItemListBinding -> binding.toMediaItemBinding()
+                is VideoItemListBinding -> binding.toMediaItemBinding()
+                is PhotoItemGridBinding -> binding.toMediaItemBinding()
+                is VideoItemGridBinding -> binding.toMediaItemBinding()
+                else -> error("Unexpected binding: $binding")
+            }
+            applyInvariantItemSetup(itemBinding)
+            root.setTag(R.id.tag_item_binding, itemBinding)
+        }
+
+        return createViewHolder(root)
+    }
+
+    private fun applyInvariantItemSetup(itemBinding: MediaItemBinding) {
+        itemBinding.apply {
+            if (!isListViewType) {
+                applyGridLayoutParams(this)
+            }
+            mediaItemHolder.setPadding(itemPaddingPx, itemPaddingPx, itemPaddingPx, itemPaddingPx)
+            mediumThumbnail.isHorizontalScrolling = scrollHorizontally
+            mediumThumbnail.applyGpuRoundedCorners(roundedCornerRadiusPx)
+            applyThemeColors(this)
+        }
+    }
+
+    private fun applyGridLayoutParams(itemBinding: MediaItemBinding) {
+        val targetW = if (scrollHorizontally) {
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        } else {
+            ViewGroup.LayoutParams.MATCH_PARENT
+        }
+        val targetH = if (scrollHorizontally) {
+            ViewGroup.LayoutParams.MATCH_PARENT
+        } else {
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        }
+        val existing = itemBinding.root.layoutParams
+        itemBinding.root.layoutParams = if (existing != null) {
+            existing.width = targetW
+            existing.height = targetH
+            existing
+        } else {
+            ViewGroup.LayoutParams(targetW, targetH)
+        }
+    }
+
+    private fun applyThemeColors(itemBinding: MediaItemBinding) {
+        itemBinding.apply {
+            mediumCheck.background?.mutate()?.applyColorFilter(properPrimaryColor)
+            mediumCheck.applyColorFilter(contrastColor)
+            if (isListViewType) {
+                mediumName.setTextColor(textColor)
+                videoDuration?.setTextColor(textColor)
+                playPortraitOutline?.applyColorFilter(textColor)
+            }
+            appliedTextColor = textColor
+            appliedPrimaryColor = properPrimaryColor
+        }
     }
 
     override fun onBindViewHolder(holder: MyRecyclerViewAdapter.ViewHolder, position: Int) {
-        val tmbItem = media.getOrNull(position) ?: return
+        val tmbItem = getItemForBind(position)
+        if (tmbItem == null) {
+            if (usePaging) {
+                val itemBinding = holder.itemView.getTag(R.id.tag_item_binding) as? MediaItemBinding ?: return
+                bindPlaceholder(itemBinding)
+            }
+            return
+        }
         val allowLongPress = (!isAGetIntent || allowMultiplePicks) && tmbItem is Medium
-        holder.bindView(tmbItem, tmbItem is Medium, allowLongPress) { itemView, adapterPosition ->
+        holder.bindView(tmbItem, tmbItem is Medium, allowLongPress) { itemView, _ ->
             if (tmbItem is Medium) {
-                setupThumbnail(itemView, tmbItem)
+                val itemBinding = itemView.getTag(R.id.tag_item_binding) as? MediaItemBinding ?: return@bindView
+                setupThumbnail(itemBinding, tmbItem)
             } else {
-                setupSection(itemView, tmbItem as ThumbnailSection)
+                val sectionBinding = itemView.getTag(R.id.tag_section_binding) as? ThumbnailSectionBinding
+                    ?: return@bindView
+                setupSection(sectionBinding, tmbItem as ThumbnailSection)
             }
         }
         bindViewHolder(holder)
     }
 
-    override fun getItemCount() = media.size
+    private fun bindPlaceholder(itemBinding: MediaItemBinding) {
+        itemBinding.apply {
+            if (!activity.isDestroyed) {
+                glideRequestManager.clear(mediumThumbnail)
+            }
+            mediumThumbnail.setImageDrawable(placeholderDrawable)
+            favorite.beGone()
+            playPortraitOutline?.beGone()
+            fileType?.beGone()
+            videoDuration?.beGone()
+            mediumName.beGone()
+            mediumCheck.beGone()
+            root.setOnClickListener(null)
+            root.setOnLongClickListener(null)
+            if (isListViewType) {
+                mediaItemHolder.isSelected = false
+            }
+        }
+    }
+
+    override fun onBindViewHolder(
+        holder: MyRecyclerViewAdapter.ViewHolder,
+        position: Int,
+        payloads: MutableList<Any>
+    ) {
+        if (payloads.isEmpty()) {
+            onBindViewHolder(holder, position)
+            return
+        }
+        val medium = peekItem(position) as? Medium ?: return
+        val itemBinding = holder.itemView.getTag(R.id.tag_item_binding) as? MediaItemBinding ?: return
+        var handled = false
+        if (payloads.contains(PAYLOAD_FAVORITE)) {
+            itemBinding.favorite.beVisibleIf(medium.isFavorite && markFavoriteItems)
+            handled = true
+        }
+        if (payloads.contains(PAYLOAD_SELECTION)) {
+            val isSelected = selectedKeys.contains(medium.path.hashCode())
+            itemBinding.mediumCheck.beVisibleIf(isSelected)
+            if (isListViewType) {
+                itemBinding.mediaItemHolder.isSelected = isSelected
+            }
+            handled = true
+        }
+        if (!handled) {
+            onBindViewHolder(holder, position)
+        }
+    }
+
+    override fun getItemCount() = if (usePaging) pagingDiffer?.itemCount ?: 0 else media.size
 
     override fun getItemViewType(position: Int): Int {
-        val tmbItem = media[position]
+        val tmbItem = peekItem(position)
         return when {
             tmbItem is ThumbnailSection -> ITEM_SECTION
-            (tmbItem as Medium).isVideo() || tmbItem.isPortrait() -> ITEM_MEDIUM_VIDEO_PORTRAIT
+            tmbItem is Medium && (tmbItem.isVideo() || tmbItem.isPortrait()) -> ITEM_MEDIUM_VIDEO_PORTRAIT
             else -> ITEM_MEDIUM_PHOTO
         }
     }
 
     override fun prepareActionMode(menu: Menu) {
+        if (usePaging) {
+            selectedMediaByKey.keys.retainAll(selectedKeys)
+        }
         val selectedItems = getSelectedItems()
         if (selectedItems.isEmpty()) {
             return
@@ -226,7 +481,7 @@ class MediaAdapter(
             R.id.cab_copy_to -> checkMediaManagementAndCopy(true)
             R.id.cab_move_to -> moveFilesTo()
             R.id.cab_create_shortcut -> createShortcut()
-            R.id.cab_select_all -> selectAll()
+            R.id.cab_select_all -> if (usePaging) selectLoadedPagingItems() else selectAll()
             R.id.cab_open_with -> openPath()
             R.id.cab_fix_date_taken -> fixDateTaken()
             R.id.cab_set_as -> setAs()
@@ -235,30 +490,76 @@ class MediaAdapter(
         }
     }
 
-    override fun getSelectableItemCount() = media.filter { it is Medium }.size
-
-    override fun getIsItemSelectable(position: Int) = !isASectionTitle(position)
-
-    override fun getItemSelectionKey(position: Int) = (media.getOrNull(position) as? Medium)?.path?.hashCode()
-
-    override fun getItemKeyPosition(key: Int) = media.indexOfFirst { (it as? Medium)?.path?.hashCode() == key }
-
-    override fun onActionModeCreated() {}
-
-    override fun onActionModeDestroyed() {}
-
-    override fun onViewRecycled(holder: ViewHolder) {
-        super.onViewRecycled(holder)
-        if (!activity.isDestroyed) {
-            val itemView = holder.itemView
-            val tmb = itemView.allViews.firstOrNull { it.id == R.id.medium_thumbnail }
-            if (tmb != null) {
-                Glide.with(activity).clear(tmb)
+    private fun selectLoadedPagingItems() {
+        val snap = pagingDiffer?.snapshot() ?: return
+        val start = snap.placeholdersBefore
+        val end = minOf(snap.size, start + snap.items.size)
+        var lastSelectable = -1
+        for (i in start until end) {
+            if (getIsItemSelectable(i)) {
+                lastSelectable = i
+            }
+        }
+        if (lastSelectable == -1) {
+            return
+        }
+        for (i in start until end) {
+            if (getIsItemSelectable(i)) {
+                toggleItemSelection(true, i, i == lastSelectable)
             }
         }
     }
 
-    fun isASectionTitle(position: Int) = media.getOrNull(position) is ThumbnailSection
+    override fun getSelectableItemCount(): Int {
+        return if (usePaging) {
+            if (totalPagedMediaCount > 0) totalPagedMediaCount else pagingDiffer?.itemCount ?: 0
+        } else {
+            selectableItemCount
+        }
+    }
+
+    override fun getIsItemSelectable(position: Int) = peekItem(position) is Medium
+
+    override fun getItemSelectionKey(position: Int): Int? {
+        val medium = peekItem(position) as? Medium ?: return null
+        val key = medium.path.hashCode()
+        if (usePaging) {
+            selectedMediaByKey[key] = medium
+        }
+        return key
+    }
+
+    override fun getItemKeyPosition(key: Int): Int {
+        if (!usePaging) {
+            return keyToPosition.get(key, -1)
+        }
+        val snap = pagingDiffer?.snapshot() ?: return -1
+        val start = snap.placeholdersBefore
+        val end = minOf(snap.size, start + snap.items.size)
+        for (i in start until end) {
+            val medium = snap[i] as? Medium ?: continue
+            if (medium.path.hashCode() == key) {
+                return i
+            }
+        }
+        return -1
+    }
+
+    override fun onActionModeCreated() = Unit
+
+    override fun onActionModeDestroyed() {
+        selectedMediaByKey.clear()
+    }
+
+    override fun onViewRecycled(holder: ViewHolder) {
+        super.onViewRecycled(holder)
+        if (!activity.isDestroyed) {
+            val itemBinding = holder.itemView.getTag(R.id.tag_item_binding) as? MediaItemBinding ?: return
+            glideRequestManager.clear(itemBinding.mediumThumbnail)
+        }
+    }
+
+    fun isASectionTitle(position: Int) = peekItem(position) is ThumbnailSection
 
     private fun checkHideBtnVisibility(menu: Menu, selectedItems: ArrayList<Medium>) {
         val isInRecycleBin = selectedItems.firstOrNull()?.getIsInRecycleBin() == true
@@ -600,19 +901,23 @@ class MediaAdapter(
                 }
 
                 val fileDirItems = ArrayList<FileDirItem>(selectedKeys.size)
-                val removeMedia = ArrayList<Medium>(selectedKeys.size)
-                val positions = getSelectedItemPositions()
-
                 selectedItems.forEach { medium ->
                     fileDirItems.add(medium.toFileDirItem())
-                    removeMedia.add(medium)
                 }
 
-                media.removeAll(removeMedia)
-                listener?.tryDeleteFiles(fileDirItems, skipRecycleBin)
-                listener?.updateMediaGridDecoration(media)
-                removeSelectedItems(positions)
-                currentMediaHash = media.hashCode()
+                if (usePaging) {
+                    listener?.tryDeleteFiles(fileDirItems, skipRecycleBin)
+                    finishActMode()
+                } else {
+                    val removeMedia = ArrayList<Medium>(selectedItems)
+                    val positions = getSelectedItemPositions()
+                    media.removeAll(removeMedia)
+                    diffGeneration.incrementAndGet()
+                    rebuildKeyIndex()
+                    listener?.tryDeleteFiles(fileDirItems, skipRecycleBin)
+                    listener?.updateMediaGridDecoration(media)
+                    removeSelectedItems(positions)
+                }
             }
         }
     }
@@ -623,15 +928,39 @@ class MediaAdapter(
 
     private fun getFirstSelectedItemPath() = getItemWithKey(selectedKeys.first())?.path
 
-    private fun getItemWithKey(key: Int): Medium? = media.firstOrNull { (it as? Medium)?.path?.hashCode() == key } as? Medium
+    private fun getItemWithKey(key: Int): Medium? {
+        if (usePaging) {
+            selectedMediaByKey[key]?.let { return it }
+            val pos = getItemKeyPosition(key)
+            return if (pos >= 0) peekItem(pos) as? Medium else null
+        }
+        val pos = keyToPosition.get(key, -1)
+        return if (pos in media.indices) media[pos] as? Medium else null
+    }
 
     fun updateMedia(newMedia: ArrayList<ThumbnailItem>) {
-        val thumbnailItems = newMedia.clone() as ArrayList<ThumbnailItem>
-        if (thumbnailItems.hashCode() != currentMediaHash) {
-            currentMediaHash = thumbnailItems.hashCode()
-            media = thumbnailItems
-            notifyDataSetChanged()
-            finishActMode()
+        if (usePaging) {
+            return
+        }
+        val newSnapshot = ArrayList(newMedia)
+        val oldSnapshot = ArrayList(media)
+        val gen = diffGeneration.incrementAndGet()
+        GalleryDispatchers.appScope.launch(GalleryDispatchers.cpuCompute) {
+            val diffResult = DiffUtil.calculateDiff(MediaDiffCallback(oldSnapshot, newSnapshot), false)
+            withContext(Dispatchers.Main) {
+                if (diffGeneration.get() != gen || activity.isDestroyed) {
+                    return@withContext
+                }
+                media = newSnapshot
+                rebuildKeyIndex()
+                diffResult.dispatchUpdatesTo(this@MediaAdapter)
+                if (selectedKeys.isNotEmpty()) {
+                    val hasInvalidKey = selectedKeys.any { keyToPosition.get(it, -1) == -1 }
+                    if (hasInvalidKey) {
+                        finishActMode()
+                    }
+                }
+            }
         }
     }
 
@@ -655,21 +984,33 @@ class MediaAdapter(
         notifyDataSetChanged()
     }
 
-    private fun setupThumbnail(view: View, medium: Medium) {
+    private fun setupThumbnail(itemBinding: MediaItemBinding, medium: Medium) {
+        if (itemBinding.appliedTextColor != textColor || itemBinding.appliedPrimaryColor != properPrimaryColor) {
+            applyThemeColors(itemBinding)
+        }
         val isSelected = selectedKeys.contains(medium.path.hashCode())
-        bindItem(view, medium).apply {
-            val padding = if (config.thumbnailSpacing <= 1) {
-                config.thumbnailSpacing
-            } else {
-                0
+        itemBinding.apply {
+            if (mediumThumbnail.scaleType != ImageView.ScaleType.FIT_CENTER) {
+                mediumThumbnail.scaleType = ImageView.ScaleType.FIT_CENTER
             }
+            val isVideo = medium.isVideo()
+            bindMediaIndicators(this, medium, isVideo, isSelected)
+            bindMediaLabels(this, medium, isVideo)
+            bindMediaThumbnail(this, medium)
+        }
+    }
 
-            mediaItemHolder.setPadding(padding, padding, padding, padding)
-
-            favorite.beVisibleIf(medium.isFavorite && config.markFavoriteItems)
-
-            playPortraitOutline?.beVisibleIf(medium.isVideo() || medium.isPortrait())
-            if (medium.isVideo()) {
+    private fun bindMediaIndicators(
+        itemBinding: MediaItemBinding,
+        medium: Medium,
+        isVideo: Boolean,
+        isSelected: Boolean
+    ) {
+        itemBinding.apply {
+            favorite.beVisibleIf(medium.isFavorite && markFavoriteItems)
+            val isPortrait = !isVideo && medium.isPortrait()
+            playPortraitOutline?.beVisibleIf(isVideo || (isPortrait && showFileTypes))
+            if (isVideo) {
                 playPortraitOutline?.setImageResource(
                     if (isListViewType) {
                         org.fossify.commons.R.drawable.ic_play_outline_vector
@@ -677,12 +1018,18 @@ class MediaAdapter(
                         org.fossify.commons.R.drawable.ic_play_vector
                     }
                 )
-                playPortraitOutline?.beVisible()
-            } else if (medium.isPortrait()) {
+            } else if (isPortrait && showFileTypes) {
                 playPortraitOutline?.setImageResource(R.drawable.ic_portrait_photo_vector)
-                playPortraitOutline?.beVisibleIf(showFileTypes)
             }
+            mediumCheck.beVisibleIf(isSelected)
+            if (isListViewType) {
+                mediaItemHolder.isSelected = isSelected
+            }
+        }
+    }
 
+    private fun bindMediaLabels(itemBinding: MediaItemBinding, medium: Medium, isVideo: Boolean) {
+        itemBinding.apply {
             if (showFileTypes && (medium.isGIF() || medium.isRaw() || medium.isSVG())) {
                 fileType?.setText(
                     when (medium.type) {
@@ -696,76 +1043,54 @@ class MediaAdapter(
                 fileType?.beGone()
             }
 
-            mediumName.beVisibleIf(displayFilenames || isListViewType)
-            mediumName.text = medium.name
-            mediumName.tag = medium.path
+            val showName = displayFilenames || isListViewType
+            mediumName.beVisibleIf(showName)
+            if (showName) {
+                mediumName.text = medium.name
+                mediumName.tag = medium.path
+            }
 
-            val showVideoDuration = medium.isVideo() && config.showThumbnailVideoDuration
+            val showVideoDuration = isVideo && showVideoDurationConfig
             if (showVideoDuration) {
-                videoDuration?.text = medium.videoDuration.getFormattedDuration()
+                videoDuration?.text = DurationFormatCache.format(medium.videoDuration)
             }
             videoDuration?.beVisibleIf(showVideoDuration)
-            if (isListViewType) {
-                videoDuration?.setTextColor(textColor)
+        }
+    }
+
+    private fun bindMediaThumbnail(itemBinding: MediaItemBinding, medium: Medium) {
+        itemBinding.apply {
+            var pathToLoad = medium.path
+            if (hasOTGConnected && root.context.isPathOnOTG(pathToLoad)) {
+                pathToLoad = pathToLoad.getOTGPublicPath(root.context)
             }
-
-            mediumCheck.beVisibleIf(isSelected)
-            if (isSelected) {
-                mediumCheck.background?.applyColorFilter(properPrimaryColor)
-                mediumCheck.applyColorFilter(contrastColor)
-            }
-
-            if (isListViewType) {
-                mediaItemHolder.isSelected = isSelected
-            }
-
-            var path = medium.path
-            if (hasOTGConnected && root.context.isPathOnOTG(path)) {
-                path = path.getOTGPublicPath(root.context)
-            }
-
-            val roundedCorners = when {
-                isListViewType -> ROUNDED_CORNERS_SMALL
-                config.fileRoundedCorners -> ROUNDED_CORNERS_BIG
-                else -> ROUNDED_CORNERS_NONE
-            }
-
-            mediumThumbnail.setBackgroundResource(
-                when (roundedCorners) {
-                    ROUNDED_CORNERS_SMALL -> R.drawable.placeholder_rounded_small
-                    ROUNDED_CORNERS_BIG -> R.drawable.placeholder_rounded_big
-                    else -> R.drawable.placeholder_square
-                }
-            )
-
             activity.loadImage(
                 type = medium.type,
-                path = path,
+                path = pathToLoad,
                 target = mediumThumbnail,
                 horizontalScroll = scrollHorizontally,
                 animateGifs = animateGifs,
                 cropThumbnails = cropThumbnails,
-                roundCorners = roundedCorners,
+                roundCorners = roundedCornersMode,
                 signature = medium.getKey(),
                 skipMemoryCacheAtPaths = rotatedImagePaths,
+                requestManager = glideRequestManager,
+                mediaStoreId = medium.mediaStoreId,
+                thumbnailSizePx = bucketSizePx,
+                placeholder = placeholderDrawable,
                 onError = {
                     mediumThumbnail.scaleType = ImageView.ScaleType.CENTER
-                    mediumThumbnail.setImageDrawable(AppCompatResources.getDrawable(activity, R.drawable.ic_vector_warning_colored))
+                    mediumThumbnail.setImageDrawable(warningDrawable)
                 }
             )
-
-            if (isListViewType) {
-                mediumName.setTextColor(textColor)
-                playPortraitOutline?.applyColorFilter(textColor)
-            }
         }
     }
 
-    private fun setupSection(view: View, section: ThumbnailSection) {
-        ThumbnailSectionBinding.bind(view).apply {
-            thumbnailSection.text = section.title
-            thumbnailSection.setTextColor(textColor)
+    private fun setupSection(sectionBinding: ThumbnailSectionBinding, section: ThumbnailSection) {
+        if (sectionBinding.thumbnailSection.currentTextColor != textColor) {
+            sectionBinding.thumbnailSection.setTextColor(textColor)
         }
+        sectionBinding.thumbnailSection.text = section.title
     }
 
     override fun onChange(position: Int): String {
@@ -774,22 +1099,6 @@ class MediaAdapter(
             realIndex++
         }
 
-        return (media[realIndex] as? Medium)?.getBubbleText(sorting, activity, dateFormat, timeFormat) ?: ""
-    }
-
-    private fun bindItem(view: View, medium: Medium): MediaItemBinding {
-        return if (isListViewType) {
-            if (!medium.isVideo() && !medium.isPortrait()) {
-                PhotoItemListBinding.bind(view).toMediaItemBinding()
-            } else {
-                VideoItemListBinding.bind(view).toMediaItemBinding()
-            }
-        } else {
-            if (!medium.isVideo() && !medium.isPortrait()) {
-                PhotoItemGridBinding.bind(view).toMediaItemBinding()
-            } else {
-                VideoItemGridBinding.bind(view).toMediaItemBinding()
-            }
-        }
+        return (peekItem(realIndex) as? Medium)?.getBubbleText(sorting, activity, dateFormat, timeFormat) ?: ""
     }
 }

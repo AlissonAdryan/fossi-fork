@@ -7,17 +7,28 @@ import org.fossify.commons.extensions.*
 import org.fossify.commons.helpers.*
 import org.fossify.commons.models.FileDirItem
 import org.fossify.gallery.helpers.*
-import java.io.File
 import java.io.Serializable
 import java.util.Calendar
 import java.util.Locale
 
-@Entity(tableName = "media", indices = [(Index(value = ["full_path"], unique = true))])
+@Entity(
+    tableName = "media",
+    indices = [
+        Index(value = ["full_path"], unique = true, name = "index_media_full_path"),
+        Index(
+            value = ["deleted_ts", "parent_path", "date_taken"],
+            orders = [Index.Order.ASC, Index.Order.ASC, Index.Order.DESC],
+            name = "index_media_deleted_parent_taken"
+        ),
+        Index(value = ["deleted_ts", "is_favorite"], name = "index_media_deleted_favorite"),
+        Index(value = ["media_store_id"], name = "index_media_store_id")
+    ]
+)
 data class Medium(
     @PrimaryKey(autoGenerate = true) var id: Long?,
     @ColumnInfo(name = "filename") var name: String,
-    @ColumnInfo(name = "full_path") var path: String,
-    @ColumnInfo(name = "parent_path") var parentPath: String,
+    @ColumnInfo(name = "full_path", collate = ColumnInfo.NOCASE) var path: String,
+    @ColumnInfo(name = "parent_path", collate = ColumnInfo.NOCASE) var parentPath: String,
     @ColumnInfo(name = "last_modified") var modified: Long,
     @ColumnInfo(name = "date_taken") var taken: Long,
     @ColumnInfo(name = "size") var size: Long,
@@ -99,13 +110,7 @@ data class Medium(
     }
 
     fun getSignature(): String {
-        val lastModified = if (modified > 1) {
-            modified
-        } else {
-            File(path).lastModified()
-        }
-
-        return "$path-$lastModified-$size"
+        return "$path-$modified-$size-${SignatureNonceStore.getRevision(path)}"
     }
 
     fun getKey() = ObjectKey(getSignature())

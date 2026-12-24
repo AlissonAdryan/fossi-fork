@@ -152,11 +152,11 @@ class PickDirectoryDialog(
 
     private fun filterFolderListBySearchQuery(query: String) {
         val adapter = binding.directoriesGrid.adapter as? DirectoryAdapter
-        var dirsToShow = allDirectories
-        if (query.isNotEmpty()) {
-            dirsToShow = dirsToShow.filter { it.name.contains(query, true) }.toMutableList() as ArrayList
+        val dirsToShow = if (query.isNotEmpty()) {
+            allDirectories.filter { it.name.contains(query, true) }.toMutableList() as ArrayList
+        } else {
+            ArrayList(allDirectories)
         }
-        dirsToShow = activity.getSortedDirectories(dirsToShow)
         checkPlaceholderVisibility(dirsToShow)
 
         val filteredFolderListUpdated = adapter?.dirs != dirsToShow
@@ -182,15 +182,19 @@ class PickDirectoryDialog(
     }
 
     private fun fetchDirectories(forceShowHiddenAndExcluded: Boolean) {
-        activity.getCachedDirectories(forceShowHidden = forceShowHiddenAndExcluded, forceShowExcluded = forceShowHiddenAndExcluded) {
+        activity.getCachedDirectories(
+            forceShowHidden = forceShowHiddenAndExcluded,
+            forceShowExcluded = forceShowHiddenAndExcluded
+        ) {
             if (it.isNotEmpty()) {
-                it.forEach {
-                    it.subfoldersMediaCount = it.mediaCnt
+                it.forEach { dir ->
+                    dir.subfoldersMediaCount = dir.mediaCnt
                 }
+                val sorted = activity.getSortedDirectories(activity.addTempFolderIfNeeded(it))
 
                 activity.runOnUiThread {
                     allDirectories.clear()
-                    gotDirectories(activity.addTempFolderIfNeeded(it))
+                    gotDirectories(sorted)
                 }
             }
         }

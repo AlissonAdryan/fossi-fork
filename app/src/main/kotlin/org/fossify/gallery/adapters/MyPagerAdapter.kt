@@ -1,12 +1,9 @@
 package org.fossify.gallery.adapters
 
 import android.os.Bundle
-import android.os.Parcelable
-import android.view.ViewGroup
 import androidx.fragment.app.Fragment
-import androidx.fragment.app.FragmentManager
-import androidx.fragment.app.FragmentStatePagerAdapter
-import androidx.viewpager.widget.PagerAdapter
+import androidx.recyclerview.widget.DiffUtil
+import androidx.viewpager2.adapter.FragmentStateAdapter
 import org.fossify.gallery.activities.ViewPagerActivity
 import org.fossify.gallery.fragments.PhotoFragment
 import org.fossify.gallery.fragments.VideoFragment
@@ -14,57 +11,111 @@ import org.fossify.gallery.fragments.ViewPagerFragment
 import org.fossify.gallery.helpers.MEDIUM
 import org.fossify.gallery.helpers.SHOULD_INIT_FRAGMENT
 import org.fossify.gallery.models.Medium
+import java.util.Locale
 
-class MyPagerAdapter(val activity: ViewPagerActivity, fm: FragmentManager, val media: MutableList<Medium>) : FragmentStatePagerAdapter(fm) {
-    private val fragments = HashMap<Int, ViewPagerFragment>()
-    var shouldInitFragment = true
+class MyPagerAdapter(
+    val activity: ViewPagerActivity,
+    initialMedia: List<Medium>
+) : FragmentStateAdapter(activity) {
+    companion object {
+        private const val HASH_SEED = 1125899906842597L
+        private const val HASH_PRIME = 31L
+        private const val TYPE_SHIFT_BITS = 32
 
-    override fun getCount() = media.size
+        fun computeItemId(medium: Medium): Long {
+            val normalized = medium.path.lowercase(Locale.ROOT)
+            var hash = HASH_SEED
+            for (i in normalized.indices) {
+                hash = HASH_PRIME * hash + normalized[i].code
+            }
+            return hash xor (medium.type.toLong() shl TYPE_SHIFT_BITS)
+        }
+    }
 
-    override fun getItem(position: Int): Fragment {
+    private val media = ArrayList<Medium>(initialMedia)
+    private val itemIds = HashSet<Long>(initialMedia.size)
+
+    init {
+        rebuildItemIds()
+    }
+
+    override fun getItemCount(): Int = media.size
+
+    override fun getItemId(position: Int): Long = computeItemId(media[position])
+
+    override fun containsItem(itemId: Long): Boolean = itemIds.contains(itemId)
+
+    override fun createFragment(position: Int): Fragment {
         val medium = media[position]
-        val bundle = Bundle()
-        bundle.putSerializable(MEDIUM, medium)
-        bundle.putBoolean(SHOULD_INIT_FRAGMENT, shouldInitFragment)
+        val bundle = Bundle().apply {
+            putSerializable(MEDIUM, medium)
+            putBoolean(SHOULD_INIT_FRAGMENT, true)
+        }
         val fragment = if (medium.isVideo()) {
             VideoFragment()
         } else {
             PhotoFragment()
         }
-
         fragment.arguments = bundle
-        return fragment
-    }
-
-    override fun getItemPosition(item: Any) = PagerAdapter.POSITION_NONE
-
-    override fun instantiateItem(container: ViewGroup, position: Int): Any {
-        val fragment = super.instantiateItem(container, position) as ViewPagerFragment
-
-        // getItem() might not be called if the activity is recreated, so the listener must be set here
         fragment.listener = activity
-
-        fragments[position] = fragment
         return fragment
     }
 
-    override fun destroyItem(container: ViewGroup, position: Int, any: Any) {
-        fragments.remove(position)
-        super.destroyItem(container, position, any)
+    fun submitMedia(newMedia: List<Medium>) {
+        val diffResult = DiffUtil.calculateDiff(
+            PagerMediaDiffCallback(ArrayList(media), newMedia),
+            false
+        )
+        media.clear()
+        media.addAll(newMedia)
+        rebuildItemIds()
+        diffResult.dispatchUpdatesTo(this)
     }
 
-    fun getCurrentFragment(position: Int) = fragments[position]
+    fun getCurrentFragment(position: Int): ViewPagerFragment? {
+        if (position !in media.indices) {
+            return null
+        }
+        val tag = "f${getItemId(position)}"
+        return activity.supportFragmentManager.findFragmentByTag(tag) as? ViewPagerFragment
+    }
 
     fun toggleFullscreen(isFullscreen: Boolean) {
-        for ((pos, fragment) in fragments) {
-            fragment.fullscreenToggled(isFullscreen)
+        for (fragment in activity.supportFragmentManager.fragments) {
+            (fragment as? ViewPagerFragment)?.fullscreenToggled(isFullscreen)
         }
     }
 
-    // try fixing TransactionTooLargeException crash on Android Nougat, tip from https://stackoverflow.com/a/43193425/1967672
-    override fun saveState(): Parcelable? {
-        val bundle = super.saveState() as Bundle?
-        bundle?.putParcelableArray("states", null)
-        return bundle
+    private fun rebuildItemIds() {
+        itemIds.clear()
+        for (medium in media) {
+            itemIds.add(computeItemId(medium))
+        }
+    }
+}
+
+class PagerMediaDiffCallback(
+    private val oldList: List<Medium>,
+    private val newList: List<Medium>
+) : DiffUtil.Callback() {
+    override fun getOldListSize(): Int = oldList.size
+
+    override fun getNewListSize(): Int = newList.size
+
+    override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
+        return MyPagerAdapter.computeItemId(oldList[oldItemPosition]) ==
+            MyPagerAdapter.computeItemId(newList[newItemPosition])
+    }
+
+    override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
+        val oldItem = oldList[oldItemPosition]
+        val newItem = newList[newItemPosition]
+        return oldItem.path == newItem.path &&
+            oldItem.name == newItem.name &&
+            oldItem.modified == newItem.modified &&
+            oldItem.size == newItem.size &&
+            oldItem.isFavorite == newItem.isFavorite &&
+            oldItem.type == newItem.type &&
+            oldItem.videoDuration == newItem.videoDuration
     }
 }

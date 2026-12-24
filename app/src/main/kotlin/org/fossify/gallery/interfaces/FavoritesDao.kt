@@ -17,13 +17,19 @@ interface FavoritesDao {
     @Query("SELECT favorites.full_path FROM favorites INNER JOIN media ON favorites.full_path = media.full_path WHERE media.deleted_ts = 0")
     fun getValidFavoritePaths(): List<String>
 
-    @Query("SELECT id FROM favorites WHERE full_path = :path COLLATE NOCASE")
+    @Query("SELECT full_path FROM favorites")
+    fun getAllFavoritePaths(): List<String>
+
+    @Query("SELECT id FROM favorites WHERE full_path = :path")
     fun isFavorite(path: String): Boolean
 
-    @Query("UPDATE OR REPLACE favorites SET filename = :newFilename, full_path = :newFullPath, parent_path = :newParentPath WHERE full_path = :oldPath COLLATE NOCASE")
+    @Query(
+        "UPDATE OR REPLACE favorites SET filename = :newFilename, full_path = :newFullPath, " +
+            "parent_path = :newParentPath WHERE full_path = :oldPath"
+    )
     fun updateFavorite(newFilename: String, newFullPath: String, newParentPath: String, oldPath: String)
 
-    @Query("DELETE FROM favorites WHERE full_path = :path COLLATE NOCASE")
+    @Query("DELETE FROM favorites WHERE full_path = :path")
     fun deleteFavoritePath(path: String)
 
     @Query("DELETE FROM favorites")

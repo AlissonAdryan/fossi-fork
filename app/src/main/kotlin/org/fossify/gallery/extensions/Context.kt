@@ -9,7 +9,6 @@ import android.database.Cursor
 import android.graphics.Bitmap
 import android.graphics.Bitmap.CompressFormat
 import android.graphics.drawable.Drawable
-import android.graphics.drawable.PictureDrawable
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Process
@@ -17,24 +16,14 @@ import android.provider.MediaStore.Files
 import android.provider.MediaStore.Images
 import android.widget.ImageView
 import com.bumptech.glide.Glide
-import com.bumptech.glide.Priority
-import com.bumptech.glide.integration.webp.WebpBitmapFactory
-import com.bumptech.glide.integration.webp.decoder.WebpDownsampler
-import com.bumptech.glide.integration.webp.decoder.WebpDrawable
-import com.bumptech.glide.integration.webp.decoder.WebpDrawableTransformation
+import com.bumptech.glide.RequestManager
 import com.bumptech.glide.load.DataSource
-import com.bumptech.glide.load.DecodeFormat
-import com.bumptech.glide.load.MultiTransformation
-import com.bumptech.glide.load.engine.DiskCacheStrategy
 import com.bumptech.glide.load.engine.GlideException
-import com.bumptech.glide.load.resource.bitmap.CenterCrop
-import com.bumptech.glide.load.resource.bitmap.FitCenter
-import com.bumptech.glide.load.resource.bitmap.RoundedCorners
 import com.bumptech.glide.request.RequestListener
 import com.bumptech.glide.request.RequestOptions
 import com.bumptech.glide.request.target.Target
 import com.bumptech.glide.signature.ObjectKey
-import com.squareup.picasso.Picasso
+import kotlinx.coroutines.launch
 import org.fossify.commons.extensions.doesThisOrParentHaveNoMedia
 import org.fossify.commons.extensions.getDocumentFile
 import org.fossify.commons.extensions.getDoesFilePathExist
@@ -50,18 +39,15 @@ import org.fossify.commons.extensions.internalStoragePath
 import org.fossify.commons.extensions.isGif
 import org.fossify.commons.extensions.isPathOnOTG
 import org.fossify.commons.extensions.isPathOnSD
-import org.fossify.commons.extensions.isPng
 import org.fossify.commons.extensions.isPortrait
 import org.fossify.commons.extensions.isRawFast
 import org.fossify.commons.extensions.isSvg
 import org.fossify.commons.extensions.isVideoFast
 import org.fossify.commons.extensions.isWebP
-import org.fossify.commons.extensions.normalizeString
 import org.fossify.commons.extensions.otgPath
 import org.fossify.commons.extensions.recycleBinPath
 import org.fossify.commons.extensions.sdCardPath
 import org.fossify.commons.extensions.toast
-import org.fossify.commons.helpers.AlphanumericComparator
 import org.fossify.commons.helpers.FAVORITES
 import org.fossify.commons.helpers.NOMEDIA
 import org.fossify.commons.helpers.SORT_BY_COUNT
@@ -80,7 +66,12 @@ import org.fossify.commons.views.MySquareImageView
 import org.fossify.gallery.R
 import org.fossify.gallery.asynctasks.GetMediaAsynctask
 import org.fossify.gallery.databases.GalleryDatabase
+import org.fossify.gallery.glide.MediaThumbnailModel
+import org.fossify.gallery.glide.ThumbnailRequestFactory
 import org.fossify.gallery.helpers.Config
+import org.fossify.gallery.helpers.DB_DELETE_BATCH_SIZE
+import org.fossify.gallery.helpers.FastAlphanumericComparator
+import org.fossify.gallery.helpers.GalleryDispatchers
 import org.fossify.gallery.helpers.GROUP_BY_DATE_TAKEN_DAILY
 import org.fossify.gallery.helpers.GROUP_BY_DATE_TAKEN_MONTHLY
 import org.fossify.gallery.helpers.GROUP_BY_LAST_MODIFIED_DAILY
@@ -91,11 +82,10 @@ import org.fossify.gallery.helpers.LOCATION_OTG
 import org.fossify.gallery.helpers.LOCATION_SD
 import org.fossify.gallery.helpers.MediaFetcher
 import org.fossify.gallery.helpers.MyWidgetProvider
-import org.fossify.gallery.helpers.PicassoRoundedCornersTransformation
 import org.fossify.gallery.helpers.RECYCLE_BIN
 import org.fossify.gallery.helpers.ROUNDED_CORNERS_NONE
-import org.fossify.gallery.helpers.ROUNDED_CORNERS_SMALL
 import org.fossify.gallery.helpers.SHOW_ALL
+import org.fossify.gallery.helpers.SignatureNonceStore
 import org.fossify.gallery.helpers.THUMBNAIL_FADE_DURATION_MS
 import org.fossify.gallery.helpers.TYPE_GIFS
 import org.fossify.gallery.helpers.TYPE_IMAGES
@@ -113,7 +103,6 @@ import org.fossify.gallery.models.Directory
 import org.fossify.gallery.models.Favorite
 import org.fossify.gallery.models.Medium
 import org.fossify.gallery.models.ThumbnailItem
-import org.fossify.gallery.svg.SvgSoftwareLayerSetter
 import java.io.File
 import java.io.FileInputStream
 import java.nio.ByteBuffer
@@ -199,59 +188,46 @@ fun Context.getSortedDirectories(source: ArrayList<Directory>): ArrayList<Direct
         return newDirsOrdered
     }
 
-    dirs.sortWith { o1, o2 ->
-        o1 as Directory
-        o2 as Directory
-
-        var result = when {
-            sorting and SORT_BY_NAME != 0 -> {
-                if (o1.sortValue.isEmpty()) {
-                    o1.sortValue = o1.name.lowercase(Locale.getDefault())
+    val isDescending = sorting and SORT_DESCENDING != 0
+    val useNumeric = sorting and SORT_USE_NUMERIC_VALUE != 0
+    when {
+        sorting and SORT_BY_NAME != 0 -> {
+            FastAlphanumericComparator.sortByKey(dirs, useNumeric, isDescending) { dir ->
+                if (dir.sortValue.isEmpty()) {
+                    dir.sortValue = dir.name.lowercase(Locale.getDefault())
                 }
-
-                if (o2.sortValue.isEmpty()) {
-                    o2.sortValue = o2.name.lowercase(Locale.getDefault())
-                }
-
-                if (sorting and SORT_USE_NUMERIC_VALUE != 0) {
-                    AlphanumericComparator().compare(
-                        string1 = o1.sortValue.normalizeString().lowercase(Locale.getDefault()),
-                        string2 = o2.sortValue.normalizeString().lowercase(Locale.getDefault())
-                    )
-                } else {
-                    o1.sortValue.normalizeString().lowercase(Locale.getDefault())
-                        .compareTo(o2.sortValue.normalizeString().lowercase(Locale.getDefault()))
-                }
+                dir.sortValue
             }
-
-            sorting and SORT_BY_PATH != 0 -> {
-                if (o1.sortValue.isEmpty()) {
-                    o1.sortValue = o1.path.lowercase(Locale.getDefault())
-                }
-
-                if (o2.sortValue.isEmpty()) {
-                    o2.sortValue = o2.path.lowercase(Locale.getDefault())
-                }
-
-                if (sorting and SORT_USE_NUMERIC_VALUE != 0) {
-                    AlphanumericComparator().compare(
-                        string1 = o1.sortValue.lowercase(Locale.getDefault()),
-                        string2 = o2.sortValue.lowercase(Locale.getDefault())
-                    )
-                } else {
-                    o1.sortValue.lowercase(Locale.getDefault())
-                        .compareTo(o2.sortValue.lowercase(Locale.getDefault()))
-                }
-            }
-
-            // SORT_BY_SIZE, SORT_BY_COUNT, SORT_BY_DATE_MODIFIED are numerical
-            else -> (o1.sortValue.toLongOrNull() ?: 0).compareTo(o2.sortValue.toLongOrNull() ?: 0)
         }
 
-        if (sorting and SORT_DESCENDING != 0) {
-            result *= -1
+        sorting and SORT_BY_PATH != 0 -> {
+            FastAlphanumericComparator.sortByKey(dirs, useNumeric, isDescending) { dir ->
+                if (dir.sortValue.isEmpty()) {
+                    dir.sortValue = dir.path.lowercase(Locale.getDefault())
+                }
+                dir.sortValue
+            }
         }
-        result
+
+        else -> {
+            val sortValues = LongArray(dirs.size) { idx ->
+                dirs[idx].sortValue.toLongOrNull() ?: 0L
+            }
+            val indices = arrayOfNulls<Int>(dirs.size)
+            for (i in dirs.indices) {
+                indices[i] = i
+            }
+            @Suppress("UNCHECKED_CAST")
+            val typedIndices = indices as Array<Int>
+            java.util.Arrays.sort(typedIndices) { idxA, idxB ->
+                val cmp = sortValues[idxA].compareTo(sortValues[idxB])
+                if (isDescending) -cmp else cmp
+            }
+            val snapshot = ArrayList<Directory>(dirs)
+            for (pos in dirs.indices) {
+                dirs[pos] = snapshot[typedIndices[pos]]
+            }
+        }
     }
 
     return movePinnedDirectoriesToFront(dirs)
@@ -293,9 +269,11 @@ fun Context.getDirsToShow(
     }
 }
 
+private fun String.fastParentPath(): String = substringBeforeLast('/', "")
+
 private fun Context.addParentWithoutMediaFiles(into: ArrayList<Directory>, path: String): Boolean {
     val isSortingAscending = config.sorting.isSortingAscending()
-    val subDirs = into.filter { File(it.path).parent.equals(path, true) } as ArrayList<Directory>
+    val subDirs = into.filter { it.path.fastParentPath().equals(path, true) } as ArrayList<Directory>
     val newDirId = max(1000L, into.maxOf { it.id ?: 0L })
     if (subDirs.isNotEmpty()) {
         val lastModified = if (isSortingAscending) {
@@ -338,19 +316,20 @@ private fun Context.addParentWithoutMediaFiles(into: ArrayList<Directory>, path:
 
 fun Context.fillWithSharedDirectParents(dirs: ArrayList<Directory>): ArrayList<Directory> {
     val allDirs = ArrayList<Directory>(dirs)
-    val childCounts = mutableMapOf<String, Int>()
+    val existingLower = dirs.mapTo(HashSet(dirs.size)) { it.path.lowercase(Locale.ROOT) }
+    val childCounts = HashMap<String, Int>()
     for (dir in dirs) {
-        File(dir.path).parent?.let {
-            val current = childCounts[it] ?: 0
-            childCounts.put(it, current + 1)
+        val parent = dir.path.fastParentPath()
+        if (parent.isNotEmpty()) {
+            childCounts[parent] = (childCounts[parent] ?: 0) + 1
         }
     }
 
     childCounts
-        .filter { dir -> dir.value > 1 && dirs.none { it.path.equals(dir.key, true) } }
-        .toList()
-        .sortedByDescending { it.first.length }
-        .forEach { (parent, _) ->
+        .filter { (parent, count) -> count > 1 && !existingLower.contains(parent.lowercase(Locale.ROOT)) }
+        .keys
+        .sortedByDescending { it.length }
+        .forEach { parent ->
             addParentWithoutMediaFiles(allDirs, parent)
         }
     return allDirs
@@ -360,50 +339,42 @@ fun Context.getDirectParentSubfolders(
     dirs: ArrayList<Directory>,
     currentPathPrefix: String
 ): ArrayList<Directory> {
-    val folders = dirs.map { it.path }.sorted().toMutableSet() as HashSet<String>
+    val folders = dirs.mapTo(HashSet(dirs.size)) { it.path }
+    val foldersLower = dirs.mapTo(HashSet(dirs.size)) { it.path.lowercase(Locale.ROOT) }
+    val parentCounts = HashMap<String, Int>()
+    for (path in folders) {
+        val parentLower = path.fastParentPath().lowercase(Locale.ROOT)
+        if (parentLower.isNotEmpty()) {
+            parentCounts[parentLower] = (parentCounts[parentLower] ?: 0) + 1
+        }
+    }
     val currentPaths = LinkedHashSet<String>()
-    val foldersWithoutMediaFiles = ArrayList<String>()
+    val foldersWithoutMediaFiles = HashSet<String>()
 
     for (path in folders) {
         if (path == RECYCLE_BIN || path == FAVORITES) {
             continue
         }
-
+        val parent = path.fastParentPath()
         if (currentPathPrefix.isNotEmpty()) {
-            if (!path.startsWith(currentPathPrefix, true)) {
-                continue
-            }
-
-            if (!File(path).parent.equals(currentPathPrefix, true)) {
+            if (!path.startsWith(currentPathPrefix, true) || !parent.equals(currentPathPrefix, true)) {
                 continue
             }
         }
 
-        if (
-            currentPathPrefix.isNotEmpty() &&
-            path.equals(currentPathPrefix, true)
-            || File(path).parent.equals(currentPathPrefix, true)
+        val parentLower = parent.lowercase(Locale.ROOT)
+        val hasDirectParentOrSibling = parentLower.isNotEmpty() &&
+            (foldersLower.contains(parentLower) || (parentCounts[parentLower] ?: 0) > 1)
+        if ((currentPathPrefix.isNotEmpty() && path.equals(currentPathPrefix, true)) ||
+            parent.equals(currentPathPrefix, true)
         ) {
             currentPaths.add(path)
-        } else if (
-            folders.any {
-                !it.equals(path, true) && (File(path).parent.equals(it, true)
-                        || File(it).parent.equals(File(path).parent, true))
-            }
-        ) {
-            // if we have folders like
-            // /storage/emulated/0/Pictures/Images and
-            // /storage/emulated/0/Pictures/Screenshots,
-            // but /storage/emulated/0/Pictures is empty, still Pictures with the first folders thumbnails and proper other info
-            val parent = File(path).parent
-            if (
-                parent != null
-                && !folders.contains(parent)
-                && dirs.none { it.path.equals(parent, true) }
-            ) {
+        } else if (hasDirectParentOrSibling) {
+            if (parent.isNotEmpty() && !foldersLower.contains(parentLower)) {
                 currentPaths.add(parent)
                 if (addParentWithoutMediaFiles(dirs, parent)) {
                     foldersWithoutMediaFiles.add(parent)
+                    foldersLower.add(parentLower)
                 }
             }
         } else {
@@ -411,18 +382,11 @@ fun Context.getDirectParentSubfolders(
         }
     }
 
-    var areDirectSubfoldersAvailable = false
-    currentPaths.forEach {
-        val path = it
-        currentPaths.forEach {
-            if (
-                !foldersWithoutMediaFiles.contains(it)
-                && !it.equals(path, true)
-                && File(it).parent?.equals(path, true) == true
-            ) {
-                areDirectSubfoldersAvailable = true
-            }
-        }
+    val currentPathsLower = currentPaths.mapTo(HashSet(currentPaths.size)) { it.lowercase(Locale.ROOT) }
+    val areDirectSubfoldersAvailable = currentPaths.any { candidate ->
+        !foldersWithoutMediaFiles.contains(candidate) &&
+            currentPathsLower.contains(candidate.fastParentPath().lowercase(Locale.ROOT)) &&
+            !candidate.fastParentPath().equals(candidate, true)
     }
 
     if (currentPathPrefix.isEmpty() && folders.contains(RECYCLE_BIN)) {
@@ -437,10 +401,7 @@ fun Context.getDirectParentSubfolders(
         return dirs.filter { currentPaths.contains(it.path) } as ArrayList<Directory>
     }
 
-    folders.clear()
-    folders.addAll(currentPaths)
-
-    val dirsToShow = dirs.filter { folders.contains(it.path) } as ArrayList<Directory>
+    val dirsToShow = dirs.filter { currentPaths.contains(it.path) } as ArrayList<Directory>
     return if (areDirectSubfoldersAvailable) {
         getDirectParentSubfolders(dirsToShow, currentPathPrefix)
     } else {
@@ -452,6 +413,8 @@ fun Context.updateSubfolderCounts(
     children: ArrayList<Directory>,
     parentDirs: ArrayList<Directory>
 ) {
+    val parentByPath = parentDirs.associateBy { it.path }
+    val childPathsLower = children.mapTo(HashSet(children.size)) { it.path.lowercase(Locale.ROOT) }
     for (child in children) {
         var longestSharedPath = ""
         for (parentDir in parentDirs) {
@@ -461,19 +424,20 @@ fun Context.updateSubfolderCounts(
             }
 
             if (
-                child.path.startsWith(parentDir.path, true)
-                && parentDir.path.length > longestSharedPath.length
+                child.path.startsWith(parentDir.path, true) &&
+                parentDir.path.length > longestSharedPath.length
             ) {
                 longestSharedPath = parentDir.path
             }
         }
 
-        // make sure we count only the proper direct subfolders, grouped the same way as on the main screen
-        parentDirs.firstOrNull { it.path == longestSharedPath }?.apply {
+        val childParent = child.path.fastParentPath()
+        val childParentLower = childParent.lowercase(Locale.ROOT)
+        parentByPath[longestSharedPath]?.apply {
             if (
-                path.equals(child.path, true)
-                || path.equals(File(child.path).parent, true)
-                || children.any { it.path.equals(File(child.path).parent, true) }
+                path.equals(child.path, true) ||
+                path.equals(childParent, true) ||
+                childPathsLower.contains(childParentLower)
             ) {
                 if (child.containsMediaFilesDirectly) {
                     subfoldersCount++
@@ -500,12 +464,11 @@ fun Context.getNoMediaFoldersSync(): ArrayList<String> {
     val projection = arrayOf(Files.FileColumns.DATA)
     val selection = "${Files.FileColumns.MEDIA_TYPE} = ? AND ${Files.FileColumns.TITLE} LIKE ?"
     val selectionArgs = arrayOf(Files.FileColumns.MEDIA_TYPE_NONE.toString(), "%$NOMEDIA%")
-    val sortOrder = "${Files.FileColumns.DATE_MODIFIED} DESC"
     val OTGPath = config.OTGPath
 
     var cursor: Cursor? = null
     try {
-        cursor = contentResolver.query(uri, projection, selection, selectionArgs, sortOrder)
+        cursor = contentResolver.query(uri, projection, selection, selectionArgs, null)
         if (cursor?.moveToFirst() == true) {
             do {
                 val path = cursor.getStringValue(Files.FileColumns.DATA) ?: continue
@@ -514,11 +477,11 @@ fun Context.getNoMediaFoldersSync(): ArrayList<String> {
                     getDoesFilePathExist(noMediaFile.absolutePath, OTGPath)
                     && noMediaFile.name == NOMEDIA
                 ) {
-                    folders.add(noMediaFile.parent)
+                    noMediaFile.parent?.let { folders.add(it) }
                 }
             } while (cursor.moveToNext())
         }
-    } catch (ignored: Exception) {
+    } catch (_: Exception) {
     } finally {
         cursor?.close()
     }
@@ -541,20 +504,20 @@ fun Context.rescanFolderMediaSync(path: String) {
             isPickVideo = false,
             showAll = false
         ) { newMedia ->
-            ensureBackgroundThread {
-                val media = newMedia.filterIsInstance<Medium>() as ArrayList<Medium>
-                try {
-                    mediaDB.insertAll(media)
-
-                    cached.forEach { thumbnailItem ->
-                        if (!newMedia.contains(thumbnailItem)) {
-                            val mediumPath = (thumbnailItem as? Medium)?.path
-                            if (mediumPath != null) {
-                                deleteDBPath(mediumPath)
-                            }
-                        }
+            GalleryDispatchers.appScope.launch(GalleryDispatchers.dbWrite) {
+                val media = newMedia.filterIsInstance<Medium>()
+                val newPaths = media.mapTo(HashSet(media.size)) { it.path.lowercase(Locale.ROOT) }
+                val stalePaths = ArrayList<String>()
+                for (thumbnailItem in cached) {
+                    val mediumPath = (thumbnailItem as? Medium)?.path ?: continue
+                    if (!newPaths.contains(mediumPath.lowercase(Locale.ROOT))) {
+                        stalePaths.add(mediumPath.replaceFirst(recycleBinPath, RECYCLE_BIN))
                     }
-                } catch (ignored: Exception) {
+                }
+                try {
+                    mediaDB.upsertMedia(media)
+                    mediaDB.deleteMediaByPathsBatched(stalePaths)
+                } catch (_: Exception) {
                 }
             }
         }.execute()
@@ -562,8 +525,12 @@ fun Context.rescanFolderMediaSync(path: String) {
 }
 
 fun Context.storeDirectoryItems(items: ArrayList<Directory>) {
-    ensureBackgroundThread {
-        directoryDB.insertAll(items)
+    val snapshot = ArrayList(items)
+    GalleryDispatchers.appScope.launch(GalleryDispatchers.dbWrite) {
+        try {
+            directoryDB.upsertDirectories(snapshot)
+        } catch (_: Exception) {
+        }
     }
 }
 
@@ -600,6 +567,7 @@ fun Context.getFolderNameFromPath(path: String): String {
     }
 }
 
+@Suppress("LongParameterList")
 fun Context.loadImage(
     type: Int,
     path: String,
@@ -609,31 +577,29 @@ fun Context.loadImage(
     cropThumbnails: Boolean,
     roundCorners: Int,
     signature: ObjectKey,
-    skipMemoryCacheAtPaths: ArrayList<String>? = null,
+    skipMemoryCacheAtPaths: Set<String>? = null,
+    requestManager: RequestManager? = null,
+    mediaStoreId: Long = 0L,
+    thumbnailSizePx: Int = 0,
+    placeholder: Drawable? = null,
     onError: (() -> Unit)? = null
 ) {
     target.isHorizontalScrolling = horizontalScroll
-    if (type == TYPE_SVGS) {
-        loadSVG(
-            path = path,
-            target = target,
-            cropThumbnails = cropThumbnails,
-            roundCorners = roundCorners,
-            signature = signature
-        )
-    } else {
-        loadImageBase(
-            path = path,
-            target = target,
-            cropThumbnails = cropThumbnails,
-            roundCorners = roundCorners,
-            signature = signature,
-            skipMemoryCacheAtPaths = skipMemoryCacheAtPaths,
-            animate = animateGifs,
-            tryLoadingWithPicasso = type == TYPE_IMAGES && path.isPng(),
-            onError = onError
-        )
-    }
+    loadImageBase(
+        path = path,
+        target = target,
+        cropThumbnails = cropThumbnails,
+        roundCorners = roundCorners,
+        signature = signature,
+        skipMemoryCacheAtPaths = skipMemoryCacheAtPaths,
+        animate = animateGifs && type != TYPE_SVGS,
+        requestManager = requestManager,
+        type = type,
+        mediaStoreId = mediaStoreId,
+        thumbnailSizePx = thumbnailSizePx,
+        placeholder = placeholder,
+        onError = onError
+    )
 }
 
 fun Context.addTempFolderIfNeeded(dirs: ArrayList<Directory>): ArrayList<Directory> {
@@ -670,163 +636,112 @@ fun Context.getPathLocation(path: String): Int {
 }
 
 @SuppressLint("CheckResult")
+@Suppress("LongParameterList")
 fun Context.loadImageBase(
     path: String,
     target: MySquareImageView,
     cropThumbnails: Boolean,
     roundCorners: Int,
     signature: ObjectKey,
-    skipMemoryCacheAtPaths: ArrayList<String>? = null,
+    skipMemoryCacheAtPaths: Set<String>? = null,
     animate: Boolean = false,
-    tryLoadingWithPicasso: Boolean = false,
     crossFadeDuration: Int = THUMBNAIL_FADE_DURATION_MS,
+    requestManager: RequestManager? = null,
+    type: Int = TYPE_IMAGES,
+    mediaStoreId: Long = 0L,
+    thumbnailSizePx: Int = 0,
+    placeholder: Drawable? = null,
     onError: (() -> Unit)? = null
 ) {
-    val options = RequestOptions()
+    val rm = requestManager ?: Glide.with(target)
+    val shouldSkipMemory = skipMemoryCacheAtPaths?.contains(path) == true
+    val needsAlpha = type == TYPE_SVGS || ThumbnailRequestFactory.needsAlphaFormat(path)
+    val options = ThumbnailRequestFactory.buildOptions(
+        cropThumbnails = cropThumbnails,
+        needsAlpha = needsAlpha,
+        bucketSizePx = thumbnailSizePx,
+        placeholder = placeholder
+    )
         .signature(signature)
-        .skipMemoryCache(skipMemoryCacheAtPaths?.contains(path) == true)
-        .priority(Priority.LOW)
-        .diskCacheStrategy(DiskCacheStrategy.RESOURCE)
-        .format(DecodeFormat.PREFER_ARGB_8888)
+        .skipMemoryCache(shouldSkipMemory)
 
-    if (cropThumbnails) {
-        options.optionalTransform(CenterCrop())
-        options.optionalTransform(
-            WebpDrawable::class.java,
-            WebpDrawableTransformation(CenterCrop())
-        )
-    } else {
-        options.optionalTransform(FitCenter())
-        options.optionalTransform(WebpDrawable::class.java, WebpDrawableTransformation(FitCenter()))
+    val useAnimatedDrawable = animate && roundCorners == ROUNDED_CORNERS_NONE &&
+        (type == TYPE_GIFS || path.isGif() || path.isWebP())
+
+    if (useAnimatedDrawable) {
+        loadAnimatedThumbnail(rm, path, options, crossFadeDuration, target, onError)
+        return
     }
 
-    // animation is only supported without rounded corners and the file must be a GIF or WEBP.
-    if (animate && roundCorners == ROUNDED_CORNERS_NONE && (path.isGif() || path.isWebP())) {
-        // this is required to make glide cache aware of changes
-        options.decode(Drawable::class.java)
-    } else {
-        options.dontAnimate()
-        // don't animate is not enough for webp files, decode as bitmap forces first frame use in animated webps
-        options.decode(Bitmap::class.java)
-    }
-
-    if (roundCorners != ROUNDED_CORNERS_NONE) {
-        val cornerSize =
-            if (roundCorners == ROUNDED_CORNERS_SMALL) org.fossify.commons.R.dimen.rounded_corner_radius_small else org.fossify.commons.R.dimen.rounded_corner_radius_big
-        val cornerRadius = resources.getDimension(cornerSize).toInt()
-        val roundedCornersTransform = RoundedCorners(cornerRadius)
-        options.optionalTransform(MultiTransformation(CenterCrop(), roundedCornersTransform))
-        options.optionalTransform(
-            WebpDrawable::class.java,
-            MultiTransformation(
-                WebpDrawableTransformation(CenterCrop()),
-                WebpDrawableTransformation(roundedCornersTransform)
-            )
-        )
-    }
-
-    WebpBitmapFactory.sUseSystemDecoder = false // CVE-2023-4863
-    var builder = Glide.with(applicationContext)
-        .load(path)
-        .apply(options)
-        .set(WebpDownsampler.USE_SYSTEM_DECODER, false) // CVE-2023-4863
-        .transition(getOptionalCrossFadeTransition(crossFadeDuration))
-
-    builder = builder.listener(object : RequestListener<Drawable> {
-        override fun onLoadFailed(
-            e: GlideException?,
-            model: Any?,
-            targetBitmap: Target<Drawable>,
-            isFirstResource: Boolean
-        ): Boolean {
-            if (tryLoadingWithPicasso) {
-                tryLoadingWithPicasso(path, target, cropThumbnails, roundCorners, signature)
-            } else {
-                onError?.invoke()
-            }
-
-            return true
-        }
-
-        override fun onResourceReady(
-            resource: Drawable,
-            model: Any,
-            targetBitmap: Target<Drawable>,
-            dataSource: DataSource,
-            isFirstResource: Boolean,
-        ) = false
-    })
-
-    builder.into(target)
+    val useMediaStoreTmb = !shouldSkipMemory &&
+        SignatureNonceStore.getRevision(path) == 0 &&
+        ThumbnailRequestFactory.shouldUseMediaStoreThumbnail(mediaStoreId, type, path)
+    loadStaticThumbnail(rm, path, type, mediaStoreId, useMediaStoreTmb, options, target, onError)
 }
 
-fun Context.loadSVG(
+@SuppressLint("CheckResult")
+private fun loadAnimatedThumbnail(
+    rm: RequestManager,
     path: String,
+    options: RequestOptions,
+    crossFadeDuration: Int,
     target: MySquareImageView,
-    cropThumbnails: Boolean,
-    roundCorners: Int,
-    signature: ObjectKey,
-    crossFadeDuration: Int = THUMBNAIL_FADE_DURATION_MS,
+    onError: (() -> Unit)?
 ) {
-    target.scaleType = if (cropThumbnails) {
-        ImageView.ScaleType.CENTER_CROP
-    } else {
-        ImageView.ScaleType.FIT_CENTER
-    }
-
-    val options = RequestOptions().signature(signature)
-    var builder = Glide.with(applicationContext)
-        .`as`(PictureDrawable::class.java)
-        .listener(SvgSoftwareLayerSetter())
-        .load(path)
+    val builder = rm.load(path)
         .apply(options)
+        .decode(Drawable::class.java)
         .transition(getOptionalCrossFadeTransition(crossFadeDuration))
-
-    if (roundCorners != ROUNDED_CORNERS_NONE) {
-        val cornerSize = when (roundCorners) {
-            ROUNDED_CORNERS_SMALL -> org.fossify.commons.R.dimen.rounded_corner_radius_small
-            else -> org.fossify.commons.R.dimen.rounded_corner_radius_big
-        }
-
-        val cornerRadius = resources.getDimension(cornerSize).toInt()
-        builder = builder.transform(CenterCrop(), RoundedCorners(cornerRadius))
+    if (onError != null) {
+        builder.listener(ErrorOnlyListener(onError))
     }
-
     builder.into(target)
 }
 
-// intended mostly for Android 11 issues, that fail loading PNG files bigger than 10 MB
-fun Context.tryLoadingWithPicasso(
+@SuppressLint("CheckResult")
+@Suppress("LongParameterList")
+private fun loadStaticThumbnail(
+    rm: RequestManager,
     path: String,
-    view: MySquareImageView,
-    cropThumbnails: Boolean,
-    roundCorners: Int,
-    signature: ObjectKey
+    type: Int,
+    mediaStoreId: Long,
+    useMediaStoreTmb: Boolean,
+    options: RequestOptions,
+    target: MySquareImageView,
+    onError: (() -> Unit)?
 ) {
-    var pathToLoad = "file://$path"
-    pathToLoad = pathToLoad.replace("%", "%25").replace("#", "%23")
-
-    try {
-        var builder = Picasso.get()
-            .load(pathToLoad)
-            .stableKey(signature.toString())
-
-        builder = if (cropThumbnails) {
-            builder.centerCrop().fit()
-        } else {
-            builder.centerInside()
+    val model: Any = if (useMediaStoreTmb) MediaThumbnailModel(mediaStoreId, path, type) else path
+    var builder = rm.asBitmap().load(model).apply(options)
+    if (useMediaStoreTmb) {
+        var fallback = rm.asBitmap().load(path).apply(options)
+        if (onError != null) {
+            fallback = fallback.listener(ErrorOnlyListener(onError))
         }
-
-        if (roundCorners != ROUNDED_CORNERS_NONE) {
-            val cornerSize =
-                if (roundCorners == ROUNDED_CORNERS_SMALL) org.fossify.commons.R.dimen.rounded_corner_radius_small else org.fossify.commons.R.dimen.rounded_corner_radius_big
-            val cornerRadius = resources.getDimension(cornerSize).toInt()
-            builder = builder.transform(PicassoRoundedCornersTransformation(cornerRadius.toFloat()))
-        }
-
-        builder.into(view)
-    } catch (e: Exception) {
+        builder = builder.error(fallback)
+    } else if (onError != null) {
+        builder = builder.listener(ErrorOnlyListener(onError))
     }
+    builder.into(target)
+}
+
+private class ErrorOnlyListener<T : Any>(private val onError: () -> Unit) : RequestListener<T> {
+    override fun onLoadFailed(
+        e: GlideException?,
+        model: Any?,
+        target: Target<T>,
+        isFirstResource: Boolean
+    ): Boolean {
+        onError()
+        return true
+    }
+
+    override fun onResourceReady(
+        resource: T,
+        model: Any,
+        target: Target<T>,
+        dataSource: DataSource,
+        isFirstResource: Boolean
+    ): Boolean = false
 }
 
 fun Context.getCachedDirectories(
@@ -927,38 +842,64 @@ fun Context.getCachedMedia(
 ) {
     ensureBackgroundThread {
         val mediaFetcher = MediaFetcher(this)
-        val foldersToScan = if (path.isEmpty()) {
-            mediaFetcher.getFoldersToScan()
-        } else {
-            arrayListOf(path)
-        }
-
-        var media = ArrayList<Medium>()
-        if (path == FAVORITES) {
-            media.addAll(mediaDB.getFavorites())
-        }
-
-        if (path == RECYCLE_BIN) {
-            media.addAll(getUpdatedDeletedMedia())
-        }
-
-        if (config.filterMedia and TYPE_PORTRAITS != 0) {
-            val foldersToAdd = ArrayList<String>()
-            for (folder in foldersToScan) {
-                val allFiles = File(folder).listFiles() ?: continue
-                allFiles.filter { it.name.startsWith("img_", true) && it.isDirectory }.forEach {
-                    foldersToAdd.add(it.absolutePath)
-                }
-            }
-            foldersToScan.addAll(foldersToAdd)
-        }
-
         val shouldShowHidden = config.shouldShowHidden
-        foldersToScan.filter { path.isNotEmpty() || !config.isFolderProtected(it) }.forEach {
+        var media = ArrayList<Medium>()
+
+        if (path.isEmpty()) {
             try {
-                val currMedia = mediaDB.getMediaFromPath(it)
-                media.addAll(currMedia)
+                val allMedia = mediaDB.getAllActiveMedia()
+                val excludedPaths = if (config.temporarilyShowExcluded) HashSet() else config.excludedFolders
+                val includedPaths = config.includedFolders
+                val folderNoMediaStatuses = HashMap<String, Boolean>()
+                getNoMediaFoldersSync().forEach { folder ->
+                    folderNoMediaStatuses["$folder/$NOMEDIA"] = true
+                }
+                val visibleFolderCache = HashMap<String, Boolean>()
+                media = ArrayList(allMedia.size)
+                for (medium in allMedia) {
+                    val parent = medium.parentPath
+                    val isVisible = visibleFolderCache.getOrPut(parent) {
+                        !config.isFolderProtected(parent) && parent.shouldFolderBeVisible(
+                            excludedPaths = excludedPaths,
+                            includedPaths = includedPaths,
+                            showHidden = shouldShowHidden,
+                            folderNoMediaStatuses = folderNoMediaStatuses
+                        ) { noMediaKey, hasNoMedia ->
+                            folderNoMediaStatuses[noMediaKey] = hasNoMedia
+                        }
+                    }
+                    if (isVisible) {
+                        media.add(medium)
+                    }
+                }
             } catch (ignored: Exception) {
+            }
+        } else {
+            val foldersToScan = arrayListOf(path)
+            if (path == FAVORITES) {
+                media.addAll(mediaDB.getFavorites())
+            }
+
+            if (path == RECYCLE_BIN) {
+                media.addAll(getUpdatedDeletedMedia())
+            }
+
+            if (config.filterMedia and TYPE_PORTRAITS != 0) {
+                val foldersToAdd = ArrayList<String>()
+                for (folder in foldersToScan) {
+                    val allFiles = File(folder).listFiles() ?: continue
+                    allFiles.filter { it.name.startsWith("img_", true) && it.isDirectory }.forEach {
+                        foldersToAdd.add(it.absolutePath)
+                    }
+                }
+                foldersToScan.addAll(foldersToAdd)
+            }
+
+            foldersToScan.forEach {
+                try {
+                    media.addAll(mediaDB.getMediaFromPath(it))
+                } catch (ignored: Exception) {
+                }
             }
         }
 
@@ -984,34 +925,72 @@ fun Context.getCachedMedia(
         mediaFetcher.sortMedia(media, config.getFolderSorting(pathToUse))
         val grouped = mediaFetcher.groupMedia(media, pathToUse)
         callback(grouped.clone() as ArrayList<ThumbnailItem>)
-        val OTGPath = config.OTGPath
 
-        try {
-            val mediaToDelete = ArrayList<Medium>()
-            // creating a new thread intentionally, do not reuse the common background thread
-            Thread {
-                media.filter { !getDoesFilePathExist(it.path, OTGPath) }.forEach {
-                    if (it.path.startsWith(recycleBinPath)) {
-                        deleteDBPath(it.path)
-                    } else {
-                        mediaToDelete.add(it)
-                    }
-                }
-
-                if (mediaToDelete.isNotEmpty()) {
-                    try {
-                        mediaDB.deleteMedia(*mediaToDelete.toTypedArray())
-
-                        mediaToDelete.filter { it.isFavorite }.forEach {
-                            favoritesDB.deleteFavoritePath(it.path)
+        if (path.isNotEmpty() && media.size <= DB_DELETE_BATCH_SIZE) {
+            val OTGPath = config.OTGPath
+            try {
+                val mediaSnapshot = ArrayList(media)
+                GalleryDispatchers.appScope.launch(GalleryDispatchers.ioMediaStore) {
+                    val pathsToDelete = ArrayList<String>()
+                    val favPathsToDelete = ArrayList<String>()
+                    for (medium in mediaSnapshot) {
+                        if (!getDoesFilePathExist(medium.path, OTGPath)) {
+                            if (medium.path.startsWith(recycleBinPath)) {
+                                deleteDBPath(medium.path)
+                            } else {
+                                pathsToDelete.add(medium.path)
+                                if (medium.isFavorite) {
+                                    favPathsToDelete.add(medium.path)
+                                }
+                            }
                         }
-                    } catch (ignored: Exception) {
+                    }
+
+                    if (pathsToDelete.isNotEmpty()) {
+                        try {
+                            mediaDB.deleteMediaByPathsBatched(pathsToDelete)
+                            favPathsToDelete.forEach { favPath ->
+                                favoritesDB.deleteFavoritePath(favPath)
+                            }
+                        } catch (ignored: Exception) {
+                        }
                     }
                 }
-            }.start()
-        } catch (ignored: Exception) {
+            } catch (ignored: Exception) {
+            }
         }
     }
+}
+
+fun Context.resolveBlockedParentPaths(includeProtected: Boolean = true): List<String> {
+    val distinctParents = try {
+        mediaDB.getDistinctActiveParentPaths()
+    } catch (_: Exception) {
+        return emptyList()
+    }
+    val excludedPaths = if (config.temporarilyShowExcluded) HashSet() else config.excludedFolders
+    val includedPaths = config.includedFolders
+    val showHidden = config.shouldShowHidden
+    val folderNoMediaStatuses = HashMap<String, Boolean>()
+    getNoMediaFoldersSync().forEach { folder ->
+        folderNoMediaStatuses["$folder/$NOMEDIA"] = true
+    }
+    val blocked = ArrayList<String>()
+    for (parent in distinctParents) {
+        val isProtected = includeProtected && config.isFolderProtected(parent)
+        val isVisible = !isProtected && parent.shouldFolderBeVisible(
+            excludedPaths = excludedPaths,
+            includedPaths = includedPaths,
+            showHidden = showHidden,
+            folderNoMediaStatuses = folderNoMediaStatuses
+        ) { noMediaKey, hasNoMedia ->
+            folderNoMediaStatuses[noMediaKey] = hasNoMedia
+        }
+        if (!isVisible) {
+            blocked.add(parent)
+        }
+    }
+    return blocked
 }
 
 fun Context.removeInvalidDBDirectories(dirs: ArrayList<Directory>? = null) {
@@ -1034,7 +1013,12 @@ fun Context.updateDBMediaPath(oldPath: String, newPath: String) {
     val newFilename = newPath.getFilenameFromPath()
     val newParentPath = newPath.getParentPath()
     try {
-        mediaDB.updateMedium(newFilename, newPath, newParentPath, oldPath)
+        mediaDB.updateMedium(
+            oldPath = oldPath,
+            newParentPath = newParentPath,
+            newFilename = newFilename,
+            newFullPath = newPath
+        )
         favoritesDB.updateFavorite(newFilename, newPath, newParentPath, oldPath)
     } catch (ignored: Exception) {
     }
@@ -1192,42 +1176,47 @@ fun Context.parseFileChannel(
     }
 }
 
+fun Context.addPathToDBSync(path: String) {
+    if (!getDoesFilePathExist(path)) {
+        return
+    }
+
+    val type = when {
+        path.isVideoFast() -> TYPE_VIDEOS
+        path.isGif() -> TYPE_GIFS
+        path.isRawFast() -> TYPE_RAWS
+        path.isSvg() -> TYPE_SVGS
+        path.isPortrait() -> TYPE_PORTRAITS
+        else -> TYPE_IMAGES
+    }
+
+    try {
+        val now = System.currentTimeMillis()
+        val isFavorite = favoritesDB.isFavorite(path)
+        val videoDuration = if (type == TYPE_VIDEOS) getDuration(path) ?: 0 else 0
+        val medium = Medium(
+            id = null,
+            name = path.getFilenameFromPath(),
+            path = path,
+            parentPath = path.getParentPath(),
+            modified = now,
+            taken = now,
+            size = File(path).length(),
+            type = type,
+            videoDuration = videoDuration,
+            isFavorite = isFavorite,
+            deletedTS = 0L,
+            mediaStoreId = 0L
+        )
+
+        mediaDB.upsertMedia(listOf(medium))
+    } catch (ignored: Exception) {
+    }
+}
+
 fun Context.addPathToDB(path: String) {
-    ensureBackgroundThread {
-        if (!getDoesFilePathExist(path)) {
-            return@ensureBackgroundThread
-        }
-
-        val type = when {
-            path.isVideoFast() -> TYPE_VIDEOS
-            path.isGif() -> TYPE_GIFS
-            path.isRawFast() -> TYPE_RAWS
-            path.isSvg() -> TYPE_SVGS
-            path.isPortrait() -> TYPE_PORTRAITS
-            else -> TYPE_IMAGES
-        }
-
-        try {
-            val isFavorite = favoritesDB.isFavorite(path)
-            val videoDuration = if (type == TYPE_VIDEOS) getDuration(path) ?: 0 else 0
-            val medium = Medium(
-                id = null,
-                name = path.getFilenameFromPath(),
-                path = path,
-                parentPath = path.getParentPath(),
-                modified = System.currentTimeMillis(),
-                taken = System.currentTimeMillis(),
-                size = File(path).length(),
-                type = type,
-                videoDuration = videoDuration,
-                isFavorite = isFavorite,
-                deletedTS = 0L,
-                mediaStoreId = 0L
-            )
-
-            mediaDB.insert(medium)
-        } catch (ignored: Exception) {
-        }
+    GalleryDispatchers.appScope.launch(GalleryDispatchers.dbWrite) {
+        addPathToDBSync(path)
     }
 }
 
@@ -1241,22 +1230,21 @@ fun Context.createDirectoryFromMedia(
     noMediaFolders: ArrayList<String>,
 ): Directory {
     val OTGPath = config.OTGPath
-    val grouped = MediaFetcher(this).groupMedia(curMedia, path)
     var thumbnail: String? = null
 
-    albumCovers.forEach {
-        if (it.path == path && getDoesFilePathExist(it.tmb, OTGPath)) {
-            thumbnail = it.tmb
+    for (cover in albumCovers) {
+        if (cover.path == path && getDoesFilePathExist(cover.tmb, OTGPath)) {
+            thumbnail = cover.tmb
+            break
         }
     }
 
     if (thumbnail == null) {
-        val sortedMedia = grouped.filter { it is Medium }.toMutableList() as ArrayList<Medium>
-        thumbnail = sortedMedia.firstOrNull { getDoesFilePathExist(it.path, OTGPath) }?.path ?: ""
+        thumbnail = curMedia.firstOrNull { getDoesFilePathExist(it.path, OTGPath) }?.path ?: ""
     }
 
-    if (config.OTGPath.isNotEmpty() && thumbnail!!.startsWith(config.OTGPath)) {
-        thumbnail = thumbnail!!.getOTGPublicPath(applicationContext)
+    if (OTGPath.isNotEmpty() && thumbnail.startsWith(OTGPath)) {
+        thumbnail = thumbnail.getOTGPublicPath(applicationContext)
     }
 
     val isSortingAscending = config.directorySorting.isSortingAscending()
@@ -1283,7 +1271,7 @@ fun Context.createDirectoryFromMedia(
     return Directory(
         id = null,
         path = path,
-        tmb = thumbnail!!,
+        tmb = thumbnail,
         name = dirName,
         mediaCnt = curMedia.size,
         modified = lastModified,
@@ -1303,29 +1291,30 @@ fun Context.getDirectorySortingValue(
     count: Int
 ): String {
     val sorting = config.directorySorting
-    val sorted = when {
-        sorting and SORT_BY_NAME != 0 -> return name
-        sorting and SORT_BY_PATH != 0 -> return path
-        sorting and SORT_BY_SIZE != 0 -> return size.toString()
-        sorting and SORT_BY_COUNT != 0 -> return count.toString()
-        sorting and SORT_BY_DATE_MODIFIED != 0 -> media.sortedBy { it.modified }
-        sorting and SORT_BY_DATE_TAKEN != 0 -> media.sortedBy { it.taken }
-        else -> media
+    val isAscending = sorting.isSortingAscending()
+    return when {
+        sorting and SORT_BY_NAME != 0 -> name
+        sorting and SORT_BY_PATH != 0 -> path
+        sorting and SORT_BY_SIZE != 0 -> size.toString()
+        sorting and SORT_BY_COUNT != 0 -> count.toString()
+        sorting and SORT_BY_DATE_MODIFIED != 0 -> {
+            if (media.isEmpty()) {
+                ""
+            } else {
+                val value = if (isAscending) media.minOf { it.modified } else media.maxOf { it.modified }
+                value.toString()
+            }
+        }
+        sorting and SORT_BY_DATE_TAKEN != 0 -> {
+            if (media.isEmpty()) {
+                ""
+            } else {
+                val value = if (isAscending) media.minOf { it.taken } else media.maxOf { it.taken }
+                value.toString()
+            }
+        }
+        else -> if (media.isEmpty()) "" else "0"
     }
-
-    val relevantMedium = if (sorting.isSortingAscending()) {
-        sorted.firstOrNull() ?: return ""
-    } else {
-        sorted.lastOrNull() ?: return ""
-    }
-
-    val result: Any = when {
-        sorting and SORT_BY_DATE_MODIFIED != 0 -> relevantMedium.modified
-        sorting and SORT_BY_DATE_TAKEN != 0 -> relevantMedium.taken
-        else -> 0
-    }
-
-    return result.toString()
 }
 
 fun Context.updateDirectoryPath(path: String) {

@@ -8,12 +8,35 @@ import android.os.Handler
 import android.view.ViewGroup
 import android.widget.RelativeLayout
 import androidx.core.net.toUri
+import androidx.lifecycle.lifecycleScope
+import androidx.paging.LoadState
+import androidx.paging.Pager
+import androidx.paging.PagingConfig
+import androidx.paging.PagingData
+import androidx.paging.insertSeparators
+import androidx.paging.map
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.bumptech.glide.Glide
 import com.bumptech.glide.request.RequestOptions
 import com.bumptech.glide.request.target.SimpleTarget
 import com.bumptech.glide.request.transition.Transition
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.fossify.commons.dialogs.CreateNewFolderDialog
 import org.fossify.commons.dialogs.RadioGroupDialog
 import org.fossify.commons.extensions.appLockManager
@@ -25,8 +48,6 @@ import org.fossify.commons.extensions.deleteFiles
 import org.fossify.commons.extensions.getDoesFilePathExist
 import org.fossify.commons.extensions.getFilenameFromPath
 import org.fossify.commons.extensions.getIsPathDirectory
-import org.fossify.commons.extensions.getLatestMediaByDateId
-import org.fossify.commons.extensions.getLatestMediaId
 import org.fossify.commons.extensions.getProperPrimaryColor
 import org.fossify.commons.extensions.getProperTextColor
 import org.fossify.commons.extensions.getTimeFormat
@@ -36,6 +57,7 @@ import org.fossify.commons.extensions.hideKeyboard
 import org.fossify.commons.extensions.isExternalStorageManager
 import org.fossify.commons.extensions.isGone
 import org.fossify.commons.extensions.isMediaFile
+import org.fossify.commons.extensions.isPathOnOTG
 import org.fossify.commons.extensions.isVideoFast
 import org.fossify.commons.extensions.isVisible
 import org.fossify.commons.extensions.recycleBinPath
@@ -57,7 +79,6 @@ import org.fossify.commons.views.MyRecyclerView
 import org.fossify.gallery.R
 import org.fossify.gallery.adapters.MediaAdapter
 import org.fossify.gallery.asynctasks.GetMediaAsynctask
-import org.fossify.gallery.databases.GalleryDatabase
 import org.fossify.gallery.databinding.ActivityMediaBinding
 import org.fossify.gallery.dialogs.ChangeGroupingDialog
 import org.fossify.gallery.dialogs.ChangeSortingDialog
@@ -81,22 +102,44 @@ import org.fossify.gallery.extensions.mediaDB
 import org.fossify.gallery.extensions.movePathsInRecycleBin
 import org.fossify.gallery.extensions.openPath
 import org.fossify.gallery.extensions.openRecycleBin
+import org.fossify.gallery.extensions.rescanFolderMediaSync
+import org.fossify.gallery.extensions.resolveBlockedParentPaths
 import org.fossify.gallery.extensions.restoreRecycleBinPaths
 import org.fossify.gallery.extensions.showRecycleBinEmptyingDialog
 import org.fossify.gallery.extensions.showRestoreConfirmationDialog
 import org.fossify.gallery.extensions.tryDeleteFileDirItem
 import org.fossify.gallery.extensions.updateWidgets
+import com.qtalk.recyclerviewfastscroller.RecyclerViewFastScroller
+import org.fossify.gallery.helpers.DB_DELETE_BATCH_SIZE
 import org.fossify.gallery.helpers.DIRECTORY
+import org.fossify.gallery.helpers.DeviceTierProfile
+import org.fossify.gallery.helpers.FastAlphanumericComparator
+import org.fossify.gallery.helpers.GROUP_BY_EXTENSION
+import org.fossify.gallery.helpers.GROUP_BY_NONE
+import org.fossify.gallery.helpers.GalleryDispatchers
 import org.fossify.gallery.helpers.GET_ANY_INTENT
 import org.fossify.gallery.helpers.GET_IMAGE_INTENT
 import org.fossify.gallery.helpers.GET_VIDEO_INTENT
+import org.fossify.gallery.helpers.GlideScrollThrottleListener
 import org.fossify.gallery.helpers.GridSpacingItemDecoration
+import org.fossify.gallery.helpers.GridThumbnailPreloader
 import org.fossify.gallery.helpers.IS_IN_RECYCLE_BIN
 import org.fossify.gallery.helpers.MAX_COLUMN_COUNT
 import org.fossify.gallery.helpers.MediaFetcher
+import org.fossify.gallery.helpers.MediaPagingQueryBuilder
+import org.fossify.gallery.helpers.MediaQuerySpec
+import org.fossify.gallery.helpers.MediaSearchQueryBuilder
+import org.fossify.gallery.helpers.MediaSeparatorMapper
+import org.fossify.gallery.helpers.MediaSyncEngine
+import org.fossify.gallery.helpers.PAGING_MAX_SIZE
+import org.fossify.gallery.helpers.PAGING_PAGE_SIZE
+import org.fossify.gallery.helpers.PAGING_PREFETCH_DISTANCE
 import org.fossify.gallery.helpers.PATH
 import org.fossify.gallery.helpers.PICKED_PATHS
+import org.fossify.gallery.helpers.RANDOM_SEED
 import org.fossify.gallery.helpers.RECYCLE_BIN
+import org.fossify.gallery.helpers.SEARCH_DEBOUNCE_MS
+import org.fossify.gallery.helpers.SEARCH_QUERY
 import org.fossify.gallery.helpers.SET_WALLPAPER_INTENT
 import org.fossify.gallery.helpers.SHOW_ALL
 import org.fossify.gallery.helpers.SHOW_FAVORITES
@@ -104,6 +147,7 @@ import org.fossify.gallery.helpers.SHOW_RECYCLE_BIN
 import org.fossify.gallery.helpers.SHOW_TEMP_HIDDEN_DURATION
 import org.fossify.gallery.helpers.SKIP_AUTHENTICATION
 import org.fossify.gallery.helpers.SLIDESHOW_START_ON_ENTER
+import org.fossify.gallery.helpers.SqlQuerySpec
 import org.fossify.gallery.helpers.VIDEO_PLAYER_APP
 import org.fossify.gallery.helpers.VIDEO_PLAYER_SYSTEM
 import org.fossify.gallery.interfaces.MediaOperationsListener
@@ -115,8 +159,6 @@ import java.io.IOException
 
 class MediaActivity : SimpleActivity(), MediaOperationsListener {
     override var isSearchBarEnabled = true
-    
-    private val LAST_MEDIA_CHECK_PERIOD = 3000L
 
     private var mPath = ""
     private var mIsGetImageIntent = false
@@ -129,12 +171,19 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     private var mShowLoadingIndicator = true
     private var mWasFullscreenViewOpen = false
     private var mLastSearchedText = ""
-    private var mLatestMediaId = 0L
-    private var mLatestMediaDateId = 0L
-    private var mLastMediaHandler = Handler()
+    private var mUsingPaging = true
+    private var mHasLoadedOnce = false
+    private var mInitialSyncDone = false
+    private var mRandomSeed = System.nanoTime()
+    private val searchQueryFlow = MutableStateFlow("")
+    private val queryRevisionFlow = MutableStateFlow(0L)
+    private var mPagingJob: Job? = null
+    private var mLegacyMedia = ArrayList<ThumbnailItem>()
     private var mTempShowHiddenHandler = Handler()
     private var mCurrAsyncTask: GetMediaAsynctask? = null
     private var mZoomListener: MyRecyclerView.MyZoomListener? = null
+    private var mScrollThrottleListener: GlideScrollThrottleListener? = null
+    private var mThumbnailPreloader: GridThumbnailPreloader? = null
 
     private var mStoredAnimateGifs = true
     private var mStoredCropThumbnails = true
@@ -149,7 +198,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     private val binding by viewBinding(ActivityMediaBinding::inflate)
 
     companion object {
-        var mMedia = ArrayList<ThumbnailItem>()
+        private const val GRID_ITEM_VIEW_CACHE_SIZE = 12
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -163,7 +212,10 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
             mAllowPickingMultiple = getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
         }
 
-        binding.mediaRefreshLayout.setOnRefreshListener { getMedia() }
+        binding.mediaRefreshLayout.setOnRefreshListener {
+            mRandomSeed = System.nanoTime()
+            getMedia(forceRescan = true)
+        }
         try {
             mPath = intent.getStringExtra(DIRECTORY) ?: ""
         } catch (e: Exception) {
@@ -175,20 +227,69 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         setupOptionsMenu()
         refreshMenuItems()
         storeStateVariables()
+        configureRecyclerView()
         setupEdgeToEdge(
             padTopSystem = listOf(binding.mediaMenu),
             padBottomImeAndSystem = listOf(binding.mediaGrid)
         )
 
-        if (mShowAll) {
-            registerFileUpdateListener()
-        }
+        registerFileUpdateListener()
+        observeSearchQueries()
 
         binding.mediaEmptyTextPlaceholder2.setOnClickListener {
             showFilterMediaDialog()
         }
 
         updateWidgets()
+    }
+
+    private fun configureRecyclerView() {
+        binding.mediaGrid.apply {
+            setHasFixedSize(true)
+            setItemViewCacheSize(GRID_ITEM_VIEW_CACHE_SIZE)
+            recycledViewPool.setMaxRecycledViews(
+                MediaAdapter.ITEM_MEDIUM_PHOTO,
+                MediaAdapter.MAX_RECYCLED_PHOTO_VIEWS
+            )
+            recycledViewPool.setMaxRecycledViews(
+                MediaAdapter.ITEM_MEDIUM_VIDEO_PORTRAIT,
+                MediaAdapter.MAX_RECYCLED_VIDEO_VIEWS
+            )
+            if (DeviceTierProfile.isLowTier) {
+                layoutAnimation = null
+            }
+        }
+    }
+
+    private fun attachScrollOptimizations(adapter: MediaAdapter) {
+        mScrollThrottleListener?.let { binding.mediaGrid.removeOnScrollListener(it) }
+        mThumbnailPreloader?.let { binding.mediaGrid.removeOnScrollListener(it) }
+
+        val throttle = GlideScrollThrottleListener(adapter.glideRequestManager)
+        val preloader = GridThumbnailPreloader(
+            requestManager = adapter.glideRequestManager,
+            throttleListener = throttle,
+            itemCountProvider = { adapter.itemCount },
+            modelProvider = adapter::getPreloadModel,
+            optionsProvider = adapter::getPreloadOptions,
+            bucketSizeProvider = { adapter.bucketSizePx },
+            signatureProvider = adapter::getPreloadSignature
+        )
+        mScrollThrottleListener = throttle
+        mThumbnailPreloader = preloader
+        binding.mediaGrid.addOnScrollListener(throttle)
+        binding.mediaGrid.addOnScrollListener(preloader)
+        binding.mediaFastscroller.setHandleStateListener(object : RecyclerViewFastScroller.HandleStateListener {
+            override fun onEngaged() {
+                throttle.setFastScrolling(true)
+            }
+
+            override fun onDragged(offset: Float, postion: Int) = Unit
+
+            override fun onReleased() {
+                throttle.setFastScrolling(false)
+            }
+        })
     }
 
     override fun onStart() {
@@ -209,7 +310,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
 
         if (mStoredScrollHorizontally != config.scrollHorizontally) {
             mLoadedInitialPhotos = false
-            binding.mediaGrid.adapter = null
+            resetPagingAndAdapter()
             getMedia()
         }
 
@@ -231,8 +332,12 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
             || mStoredRoundedCorners != config.fileRoundedCorners
             || mStoredMarkFavoriteItems != config.markFavoriteItems
         ) {
-            binding.mediaGrid.adapter = null
-            setupAdapter()
+            resetPagingAndAdapter()
+            if (mUsingPaging) {
+                getMedia()
+            } else {
+                setupAdapter()
+            }
         }
 
         refreshMenuItems()
@@ -250,8 +355,9 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         binding.mediaEmptyTextPlaceholder2.bringToFront()
 
         // do not refresh Random sorted files after opening a fullscreen image and going Back
-        val isRandomSorting = config.getFolderSorting(mPath) and SORT_BY_RANDOM != 0
-        if (mMedia.isEmpty() || !isRandomSorting || (isRandomSorting && !mWasFullscreenViewOpen)) {
+        val pathToUse = if (mShowAll) SHOW_ALL else mPath
+        val isRandomSorting = config.getFolderSorting(pathToUse) and SORT_BY_RANDOM != 0
+        if (!mHasLoadedOnce || !isRandomSorting || !mWasFullscreenViewOpen) {
             if (shouldSkipAuthentication()) {
                 tryLoadGallery()
             } else {
@@ -271,9 +377,8 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         mIsGettingMedia = false
         binding.mediaRefreshLayout.isRefreshing = false
         storeStateVariables()
-        mLastMediaHandler.removeCallbacksAndMessages(null)
 
-        if (!mMedia.isEmpty()) {
+        if (!mUsingPaging && mLegacyMedia.isNotEmpty()) {
             mCurrAsyncTask?.stopFetching()
         }
     }
@@ -293,16 +398,24 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        unregisterFileUpdateListener()
+        mPagingJob?.cancel()
+        mPagingJob = null
         if (config.showAll && !isChangingConfigurations) {
             config.temporarilyShowHidden = false
             config.tempSkipDeleteConfirmation = false
             config.tempSkipRecycleBin = false
-            unregisterFileUpdateListener()
-            GalleryDatabase.destroyInstance()
         }
 
         mTempShowHiddenHandler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
+    override fun onMediaStoreChanged() {
+        val pathToUse = if (mShowAll) SHOW_ALL else mPath
+        if (!isDestroyed && config.getFolderSorting(pathToUse) and SORT_BY_RANDOM == 0) {
+            getMedia()
+        }
     }
 
     override fun onBackPressedCompat(): Boolean {
@@ -321,7 +434,9 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     override fun onActivityResult(requestCode: Int, resultCode: Int, resultData: Intent?) {
         if (requestCode == REQUEST_EDIT_IMAGE) {
             if (resultCode == RESULT_OK && resultData != null) {
-                mMedia.clear()
+                if (!mUsingPaging) {
+                    mLegacyMedia.clear()
+                }
                 refreshItems()
             }
         }
@@ -399,16 +514,22 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     }
 
     private fun startSlideshow() {
-        if (mMedia.isNotEmpty()) {
-            hideKeyboard()
-            Intent(this, ViewPagerActivity::class.java).apply {
-                val item = mMedia.firstOrNull { it is Medium } as? Medium ?: return
-                putExtra(SKIP_AUTHENTICATION, shouldSkipAuthentication())
-                putExtra(PATH, item.path)
-                putExtra(SHOW_ALL, mShowAll)
-                putExtra(SLIDESHOW_START_ON_ENTER, true)
-                startActivity(this)
-            }
+        val firstPath = getMediaAdapter()?.firstLoadedMedium()?.path
+            ?: (mLegacyMedia.firstOrNull { it is Medium } as? Medium)?.path
+            ?: return
+        hideKeyboard()
+        Intent(this, ViewPagerActivity::class.java).apply {
+            putExtra(SKIP_AUTHENTICATION, shouldSkipAuthentication())
+            putExtra(PATH, firstPath)
+            putExtra(DIRECTORY, mPath)
+            putExtra(SEARCH_QUERY, mLastSearchedText)
+            putExtra(RANDOM_SEED, mRandomSeed)
+            putExtra(SHOW_ALL, mShowAll)
+            putExtra(SHOW_FAVORITES, mPath == FAVORITES)
+            putExtra(SHOW_RECYCLE_BIN, mPath == RECYCLE_BIN)
+            putExtra(IS_FROM_GALLERY, true)
+            putExtra(SLIDESHOW_START_ON_ENTER, true)
+            startActivity(this)
         }
     }
 
@@ -431,16 +552,19 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         }
     }
 
-    private fun searchQueryChanged(text: String) {
-        ensureBackgroundThread {
-            try {
-                val filtered = mMedia
-                    .filter { it is Medium && it.name.contains(text, true) } as ArrayList
-                filtered.sortBy { it is Medium && !it.name.startsWith(text, true) }
-                val grouped = MediaFetcher(applicationContext).groupMedia(
-                    media = filtered as ArrayList<Medium>, path = mPath
-                )
-                runOnUiThread {
+    @OptIn(FlowPreview::class)
+    private fun observeSearchQueries() {
+        lifecycleScope.launch {
+            searchQueryFlow
+                .debounce(SEARCH_DEBOUNCE_MS)
+                .distinctUntilChanged()
+                .collectLatest { text ->
+                    if (mUsingPaging) {
+                        return@collectLatest
+                    }
+                    val grouped = withContext(GalleryDispatchers.cpuCompute) {
+                        filterAndGroupMedia(text)
+                    }
                     if (grouped.isEmpty()) {
                         binding.mediaEmptyTextPlaceholder.text =
                             getString(org.fossify.commons.R.string.no_items_found)
@@ -454,9 +578,33 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
                     handleGridSpacing(grouped)
                     getMediaAdapter()?.updateMedia(grouped)
                 }
-            } catch (ignored: Exception) {
-            }
         }
+    }
+
+    private fun filterAndGroupMedia(rawText: String): ArrayList<ThumbnailItem> {
+        return try {
+            val normalizedQuery = FastAlphanumericComparator.normalizeForSort(rawText.trim())
+            val mediaSnapshot = ArrayList(mLegacyMedia)
+            if (normalizedQuery.isEmpty()) {
+                return mediaSnapshot
+            }
+            val matched = ArrayList<Pair<Medium, Boolean>>()
+            for (item in mediaSnapshot.filterIsInstance<Medium>()) {
+                val normalizedName = FastAlphanumericComparator.normalizeForSort(item.name)
+                if (normalizedName.contains(normalizedQuery)) {
+                    matched.add(item to !normalizedName.startsWith(normalizedQuery))
+                }
+            }
+            matched.sortBy { it.second }
+            val filtered = matched.mapTo(ArrayList(matched.size)) { it.first }
+            MediaFetcher(applicationContext).groupMedia(media = filtered, path = mPath)
+        } catch (_: Exception) {
+            ArrayList()
+        }
+    }
+
+    private fun searchQueryChanged(text: String) {
+        searchQueryFlow.value = text
     }
 
     private fun tryLoadGallery() {
@@ -495,39 +643,19 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     private fun getMediaAdapter() = binding.mediaGrid.adapter as? MediaAdapter
 
     private fun setupAdapter() {
+        if (mUsingPaging) {
+            ensurePagingAdapter()
+            return
+        }
         if (!mShowAll && isDirEmpty()) {
             return
         }
 
         val currAdapter = binding.mediaGrid.adapter
         if (currAdapter == null) {
-            initZoomListener()
-            MediaAdapter(
-                activity = this,
-                media = mMedia.clone() as ArrayList<ThumbnailItem>,
-                listener = this,
-                isAGetIntent = mIsGetImageIntent || mIsGetVideoIntent || mIsGetAnyIntent,
-                allowMultiplePicks = mAllowPickingMultiple,
-                path = mPath,
-                recyclerView = binding.mediaGrid
-            ) {
-                if (it is Medium && !isFinishing) {
-                    itemClicked(it.path)
-                }
-            }.apply {
-                setupZoomListener(mZoomListener)
-                binding.mediaGrid.adapter = this
-            }
-
-            val viewType = config.getFolderViewType(if (mShowAll) SHOW_ALL else mPath)
-            if (viewType == VIEW_TYPE_LIST && areSystemAnimationsEnabled) {
-                binding.mediaGrid.scheduleLayoutAnimation()
-            }
-
-            setupLayoutManager()
-            handleGridSpacing()
+            attachLegacyAdapter()
         } else if (mLastSearchedText.isEmpty()) {
-            (currAdapter as MediaAdapter).updateMedia(mMedia)
+            (currAdapter as MediaAdapter).updateMedia(mLegacyMedia)
             handleGridSpacing()
         } else {
             searchQueryChanged(mLastSearchedText)
@@ -536,39 +664,147 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         setupScrollDirection()
     }
 
+    private fun attachLegacyAdapter() {
+        initZoomListener()
+        MediaAdapter(
+            activity = this,
+            media = mLegacyMedia.clone() as ArrayList<ThumbnailItem>,
+            listener = this,
+            isAGetIntent = mIsGetImageIntent || mIsGetVideoIntent || mIsGetAnyIntent,
+            allowMultiplePicks = mAllowPickingMultiple,
+            path = mPath,
+            recyclerView = binding.mediaGrid,
+            usePaging = false
+        ) {
+            if (it is Medium && !isFinishing) {
+                itemClicked(it.path)
+            }
+        }.apply {
+            setupZoomListener(mZoomListener)
+            binding.mediaGrid.adapter = this
+            attachScrollOptimizations(this)
+        }
+        maybeScheduleListAnimation()
+        setupLayoutManager()
+        handleGridSpacing()
+    }
+
+    private fun maybeScheduleListAnimation() {
+        val viewType = config.getFolderViewType(if (mShowAll) SHOW_ALL else mPath)
+        if (viewType == VIEW_TYPE_LIST && areSystemAnimationsEnabled && !DeviceTierProfile.isLowTier) {
+            binding.mediaGrid.scheduleLayoutAnimation()
+        }
+    }
+
+    private fun shouldUsePaging(): Boolean {
+        if (mPath.isNotEmpty() && isPathOnOTG(mPath)) {
+            return false
+        }
+        val pathToUse = if (mShowAll) SHOW_ALL else mPath
+        val grouping = config.getFolderGrouping(pathToUse)
+        return config.scrollHorizontally || grouping and GROUP_BY_EXTENSION == 0
+    }
+
+    private fun resetPagingAndAdapter() {
+        mPagingJob?.cancel()
+        mPagingJob = null
+        binding.mediaGrid.adapter = null
+    }
+
+    private fun ensurePagingAdapter(): MediaAdapter {
+        val existing = getMediaAdapter()
+        if (existing != null && existing.usePaging) {
+            return existing
+        }
+        initZoomListener()
+        val adapter = MediaAdapter(
+            activity = this,
+            media = ArrayList(),
+            listener = this,
+            isAGetIntent = mIsGetImageIntent || mIsGetVideoIntent || mIsGetAnyIntent,
+            allowMultiplePicks = mAllowPickingMultiple,
+            path = mPath,
+            recyclerView = binding.mediaGrid,
+            usePaging = true
+        ) {
+            if (it is Medium && !isFinishing) {
+                itemClicked(it.path)
+            }
+        }
+        adapter.addLoadStateListener { loadStates ->
+            if (loadStates.refresh is LoadState.NotLoading) {
+                onPagingLoadFinished(adapter)
+            }
+        }
+        adapter.setupZoomListener(mZoomListener)
+        binding.mediaGrid.adapter = adapter
+        attachScrollOptimizations(adapter)
+        maybeScheduleListAnimation()
+        setupLayoutManager()
+        handleGridSpacing()
+        setupScrollDirection()
+        return adapter
+    }
+
+    private fun onPagingLoadFinished(adapter: MediaAdapter) {
+        val isEmpty = adapter.itemCount == 0
+        if (!isEmpty || mInitialSyncDone || mLastSearchedText.isNotEmpty()) {
+            binding.loadingIndicator.hide()
+            binding.mediaRefreshLayout.isRefreshing = false
+        }
+        val showEmpty = isEmpty && (mInitialSyncDone || mLastSearchedText.isNotEmpty())
+        binding.mediaEmptyTextPlaceholder.beVisibleIf(showEmpty)
+        binding.mediaEmptyTextPlaceholder2.beVisibleIf(showEmpty && mLastSearchedText.isEmpty())
+        if (showEmpty) {
+            binding.mediaEmptyTextPlaceholder.text = if (mLastSearchedText.isNotEmpty()) {
+                getString(org.fossify.commons.R.string.no_items_found)
+            } else {
+                getString(R.string.no_media_with_filters)
+            }
+        }
+        binding.mediaFastscroller.beVisibleIf(!showEmpty)
+        val shouldHandleEmpty = isEmpty && mInitialSyncDone && mLastSearchedText.isEmpty()
+        if (shouldHandleEmpty && !mShowAll) {
+            handleEmptyPagedDirectory()
+        }
+    }
+
+    private fun handleEmptyPagedDirectory() {
+        if (config.filterMedia <= 0) {
+            return
+        }
+        if (mPath != FAVORITES && mPath != RECYCLE_BIN) {
+            deleteDirectoryIfEmpty()
+            deleteDBDirectory()
+        }
+        if (mPath == FAVORITES) {
+            GalleryDispatchers.appScope.launch(GalleryDispatchers.dbWrite) {
+                try {
+                    directoryDB.deleteDirPath(FAVORITES)
+                } catch (_: Exception) {
+                }
+            }
+        }
+        if (mPath == RECYCLE_BIN) {
+            binding.mediaEmptyTextPlaceholder.setText(org.fossify.commons.R.string.no_items_found)
+            binding.mediaEmptyTextPlaceholder.beVisible()
+            binding.mediaEmptyTextPlaceholder2.beGone()
+        } else {
+            finish()
+        }
+    }
+
     private fun setupScrollDirection() {
         val viewType = config.getFolderViewType(if (mShowAll) SHOW_ALL else mPath)
         val scrollHorizontally = config.scrollHorizontally && viewType == VIEW_TYPE_GRID
         binding.mediaFastscroller.setScrollVertically(!scrollHorizontally)
     }
 
-    private fun checkLastMediaChanged() {
-        if (isDestroyed || config.getFolderSorting(mPath) and SORT_BY_RANDOM != 0) {
-            return
-        }
-
-        mLastMediaHandler.removeCallbacksAndMessages(null)
-        mLastMediaHandler.postDelayed({
-            ensureBackgroundThread {
-                val mediaId = getLatestMediaId()
-                val mediaDateId = getLatestMediaByDateId()
-                if (mLatestMediaId != mediaId || mLatestMediaDateId != mediaDateId) {
-                    mLatestMediaId = mediaId
-                    mLatestMediaDateId = mediaDateId
-                    runOnUiThread {
-                        getMedia()
-                    }
-                } else {
-                    checkLastMediaChanged()
-                }
-            }
-        }, LAST_MEDIA_CHECK_PERIOD)
-    }
-
     private fun showSortingDialog() {
         ChangeSortingDialog(this, false, true, mPath) {
             mLoadedInitialPhotos = false
-            binding.mediaGrid.adapter = null
+            mRandomSeed = System.nanoTime()
+            resetPagingAndAdapter()
             getMedia()
         }
     }
@@ -577,7 +813,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         FilterMediaDialog(this) {
             mLoadedInitialPhotos = false
             binding.mediaRefreshLayout.isRefreshing = true
-            binding.mediaGrid.adapter = null
+            resetPagingAndAdapter()
             getMedia()
         }
     }
@@ -599,13 +835,29 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     }
 
     private fun restoreAllFiles() {
-        val paths = mMedia.filter { it is Medium }.map { (it as Medium).path } as ArrayList<String>
-        showRestoreConfirmationDialog(paths.size) {
-            restoreRecycleBinPaths(paths) {
-                ensureBackgroundThread {
-                    directoryDB.deleteDirPath(RECYCLE_BIN)
+        lifecycleScope.launch(GalleryDispatchers.ioMediaStore) {
+            val paths = try {
+                mediaDB.getDeletedMediaPaths().mapTo(ArrayList()) {
+                    File(recycleBinPath, it.removePrefix(RECYCLE_BIN)).toString()
                 }
-                finish()
+            } catch (_: Exception) {
+                ArrayList()
+            }
+            if (paths.isEmpty() || isDestroyed) {
+                return@launch
+            }
+            withContext(Dispatchers.Main) {
+                showRestoreConfirmationDialog(paths.size) {
+                    restoreRecycleBinPaths(paths) {
+                        GalleryDispatchers.appScope.launch(GalleryDispatchers.dbWrite) {
+                            try {
+                                directoryDB.deleteDirPath(RECYCLE_BIN)
+                            } catch (_: Exception) {
+                            }
+                        }
+                        finish()
+                    }
+                }
             }
         }
     }
@@ -626,15 +878,19 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         ChangeViewTypeDialog(this, false, mPath) {
             refreshMenuItems()
             setupLayoutManager()
-            binding.mediaGrid.adapter = null
-            setupAdapter()
+            resetPagingAndAdapter()
+            if (mUsingPaging) {
+                getMedia()
+            } else {
+                setupAdapter()
+            }
         }
     }
 
     private fun showGroupByDialog() {
         ChangeGroupingDialog(this, mPath) {
             mLoadedInitialPhotos = false
-            binding.mediaGrid.adapter = null
+            resetPagingAndAdapter()
             getMedia()
         }
     }
@@ -652,7 +908,24 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         }
     }
 
-    private fun getMedia() {
+    private fun getMedia(forceRescan: Boolean = false) {
+        mHasLoadedOnce = true
+        mUsingPaging = shouldUsePaging()
+        if (mUsingPaging) {
+            mCurrAsyncTask?.stopFetching()
+            ensurePagingAdapter()
+            if (mPagingJob?.isActive != true) {
+                startPagingPipeline()
+            } else if (forceRescan) {
+                queryRevisionFlow.value += 1L
+            }
+            triggerBackgroundSync(forceRescan)
+            mLoadedInitialPhotos = true
+            return
+        }
+
+        mPagingJob?.cancel()
+        mPagingJob = null
         if (mIsGettingMedia) {
             return
         }
@@ -680,6 +953,228 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         mLoadedInitialPhotos = true
     }
 
+    @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
+    private fun startPagingPipeline() {
+        mPagingJob?.cancel()
+        mPagingJob = lifecycleScope.launch {
+            combine(
+                searchQueryFlow.debounce(SEARCH_DEBOUNCE_MS).distinctUntilChanged(),
+                queryRevisionFlow
+            ) { query, _ -> query }
+                .flatMapLatest { query -> buildMediaPagingFlow(query) }
+                .collectLatest { pagingData ->
+                    getMediaAdapter()?.submitPagingData(pagingData)
+                }
+        }
+    }
+
+    private data class ResolvedMediaQuery(
+        val sqlSpec: SqlQuerySpec,
+        val totalCount: Int,
+        val effectiveGrouping: Int,
+        val sectionCounts: Map<String, Int>
+    )
+
+    private fun buildMediaPagingFlow(rawQuery: String): Flow<PagingData<ThumbnailItem>> = flow {
+        val resolved = withContext(GalleryDispatchers.ioMediaStore) {
+            resolveMediaQuery(rawQuery)
+        }
+        getMediaAdapter()?.setTotalMediaCount(resolved.totalCount)
+        val mapper = MediaSeparatorMapper.fromContext(
+            context = applicationContext,
+            grouping = resolved.effectiveGrouping,
+            sectionCounts = resolved.sectionCounts
+        )
+        val isRecycleBin = mPath == RECYCLE_BIN
+        val binDir = recycleBinPath
+        val pagerFlow = Pager(
+            config = PagingConfig(
+                pageSize = PAGING_PAGE_SIZE,
+                prefetchDistance = PAGING_PREFETCH_DISTANCE,
+                maxSize = PAGING_MAX_SIZE,
+                enablePlaceholders = true
+            )
+        ) {
+            mediaDB.getMediaPagingSource(resolved.sqlSpec.toSupportQuery())
+        }.flow.map { pagingData ->
+            val mapped = pagingData.map<Medium, ThumbnailItem> { medium ->
+                if (isRecycleBin) {
+                    medium.copy(path = File(binDir, medium.path.removePrefix(RECYCLE_BIN)).toString())
+                } else {
+                    medium
+                }
+            }
+            if (mapper.isGroupingEnabled) {
+                mapped.insertSeparators { before, after ->
+                    mapper.separatorBetween(before as? Medium, after as? Medium)
+                }
+            } else {
+                mapped
+            }
+        }
+        emitAll(pagerFlow)
+    }
+
+    private fun resolveMediaQuery(rawQuery: String): ResolvedMediaQuery {
+        val pathToUse = if (mShowAll) SHOW_ALL else mPath
+        val sorting = config.getFolderSorting(pathToUse)
+        val rawGrouping = config.getFolderGrouping(pathToUse)
+        val effectiveGrouping = MediaPagingQueryBuilder.resolveEffectiveGrouping(
+            rawGrouping,
+            config.scrollHorizontally
+        )
+        val includeBlocked = mShowAll || (mPath == FAVORITES && !config.shouldShowHidden)
+        val blocked = if (includeBlocked) resolveBlockedParentPaths(includeProtected = mShowAll) else emptyList()
+        val mediaSpec = buildCurrentMediaQuerySpec(blocked, effectiveGrouping, sorting)
+        val trimmed = rawQuery.trim()
+        if (trimmed.isEmpty()) {
+            val pagedSql = MediaPagingQueryBuilder.buildPagedSql(mediaSpec)
+            val total = safeCountMedia(pagedSql)
+            val sectionCounts = loadSectionCounts(mediaSpec)
+            return ResolvedMediaQuery(pagedSql, total, effectiveGrouping, sectionCounts)
+        }
+
+        val orderArgs = ArrayList<Any>()
+        val customOrderBy = if (effectiveGrouping and GROUP_BY_NONE == 0) {
+            MediaPagingQueryBuilder.buildOrderByClause(sorting, effectiveGrouping, mRandomSeed, orderArgs)
+        } else {
+            null
+        }
+        val (sqlSpec, total) = resolveMediaSearchSql(trimmed, mediaSpec, customOrderBy, orderArgs)
+        return ResolvedMediaQuery(sqlSpec, total, effectiveGrouping, emptyMap())
+    }
+
+    private fun buildCurrentMediaQuerySpec(
+        blocked: List<String>,
+        effectiveGrouping: Int = MediaPagingQueryBuilder.resolveEffectiveGrouping(
+            config.getFolderGrouping(if (mShowAll) SHOW_ALL else mPath),
+            config.scrollHorizontally
+        ),
+        sorting: Int = config.getFolderSorting(if (mShowAll) SHOW_ALL else mPath)
+    ): MediaQuerySpec {
+        val allowedMask = resolveAllowedTypeMask()
+        return MediaQuerySpec(
+            path = mPath,
+            showAll = mShowAll,
+            allowedTypeMask = allowedMask,
+            showHidden = config.shouldShowHidden,
+            sorting = sorting,
+            grouping = effectiveGrouping,
+            scrollHorizontally = config.scrollHorizontally,
+            blockedParentPaths = blocked,
+            randomSeed = mRandomSeed
+        )
+    }
+
+    private fun resolveAllowedTypeMask(): Int {
+        val videosOnly = mIsGetVideoIntent && !mIsGetImageIntent
+        val imagesOnly = mIsGetImageIntent && !mIsGetVideoIntent
+        return when {
+            videosOnly -> org.fossify.gallery.helpers.TYPE_VIDEOS
+            imagesOnly -> org.fossify.gallery.helpers.TYPE_IMAGES
+            else -> config.filterMedia
+        }
+    }
+
+    private fun resolveMediaSearchSql(
+        query: String,
+        spec: MediaQuerySpec,
+        customOrderBy: String?,
+        customOrderByArgs: List<Any>
+    ): Pair<SqlQuerySpec, Int> {
+        val parsed = MediaSearchQueryBuilder.parseQuery(query)
+        val scopedParent = if (!spec.showAll && spec.path != FAVORITES && spec.path != RECYCLE_BIN) {
+            spec.path
+        } else {
+            null
+        }
+        val primary = MediaSearchQueryBuilder.buildPrimarySql(
+            parsed = parsed,
+            parentPath = scopedParent,
+            allowedTypeMask = spec.allowedTypeMask,
+            showHidden = spec.showHidden,
+            limit = null,
+            blockedParentPaths = spec.blockedParentPaths,
+            favoritesOnlyScope = spec.path == FAVORITES,
+            recycleBinOnly = spec.path == RECYCLE_BIN,
+            customOrderBy = customOrderBy,
+            customOrderByArgs = customOrderByArgs
+        )
+        val primaryCount = safeCountMedia(primary)
+        if (primaryCount > 0) {
+            return primary to primaryCount
+        }
+        val fallback = MediaSearchQueryBuilder.buildLikeFallbackSql(
+            parsed = parsed,
+            parentPath = scopedParent,
+            allowedTypeMask = spec.allowedTypeMask,
+            showHidden = spec.showHidden,
+            limit = null,
+            blockedParentPaths = spec.blockedParentPaths,
+            favoritesOnlyScope = spec.path == FAVORITES,
+            recycleBinOnly = spec.path == RECYCLE_BIN,
+            customOrderBy = customOrderBy,
+            customOrderByArgs = customOrderByArgs
+        ) ?: return primary to 0
+        return fallback to safeCountMedia(fallback)
+    }
+
+    private fun safeCountMedia(spec: SqlQuerySpec): Int {
+        return try {
+            mediaDB.countMediaRaw(MediaPagingQueryBuilder.buildCountSql(spec).toSupportQuery())
+        } catch (_: Exception) {
+            0
+        }
+    }
+
+    private fun loadSectionCounts(spec: MediaQuerySpec): Map<String, Int> {
+        val countSql = MediaPagingQueryBuilder.buildSectionCountsSql(spec) ?: return emptyMap()
+        return try {
+            mediaDB.getSectionCountsRaw(countSql.toSupportQuery())
+                .associate { it.sectionKey to it.itemCount }
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private fun triggerBackgroundSync(forceRescan: Boolean) {
+        lifecycleScope.launch(GalleryDispatchers.ioMediaStore) {
+            if (mPath != RECYCLE_BIN) {
+                syncMediaForCurrentPath(forceRescan)
+            }
+            mInitialSyncDone = true
+            withContext(Dispatchers.Main) {
+                if (!isDestroyed && mUsingPaging) {
+                    binding.mediaRefreshLayout.isRefreshing = false
+                    getMediaAdapter()?.takeIf { it.itemCount == 0 && mLastSearchedText.isEmpty() }?.let { adapter ->
+                        onPagingLoadFinished(adapter)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun syncMediaForCurrentPath(forceRescan: Boolean) {
+        val isSingleRealFolder = !mShowAll && mPath.isNotEmpty() && mPath != FAVORITES
+        if (!isSingleRealFolder) {
+            MediaSyncEngine.syncIncremental(applicationContext, forceFull = forceRescan)
+            return
+        }
+        val emptyInDb = safeCountMedia(
+            MediaPagingQueryBuilder.buildPagedSql(buildCurrentMediaQuerySpec(emptyList()))
+        ) == 0
+        if (shouldRescanSingleFolder(forceRescan, emptyInDb)) {
+            rescanFolderMediaSync(mPath)
+        } else {
+            MediaSyncEngine.syncIncremental(applicationContext, forceFull = false)
+        }
+    }
+
+    private fun shouldRescanSingleFolder(forceRescan: Boolean, emptyInDb: Boolean): Boolean {
+        val needsFullFolderScan = forceRescan || emptyInDb
+        return needsFullFolderScan || config.shouldShowHidden || config.includedFolders.isNotEmpty()
+    }
+
     private fun startAsyncTask() {
         mCurrAsyncTask?.stopFetching()
         mCurrAsyncTask = GetMediaAsynctask(
@@ -690,25 +1185,34 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
             showAll = mShowAll
         ) {
             ensureBackgroundThread {
-                val oldMedia = mMedia.clone() as ArrayList<ThumbnailItem>
+                val oldMedia = mLegacyMedia.clone() as ArrayList<ThumbnailItem>
                 val newMedia = it
                 try {
                     gotMedia(newMedia, false)
 
                     // remove cached files that are no longer valid for whatever reason
-                    val newPaths = newMedia.mapNotNull { it as? Medium }.map { it.path }
-                    oldMedia
-                        .mapNotNull { it as? Medium }
-                        .filter { !newPaths.contains(it.path) }
-                        .forEach {
-                            if (mPath == FAVORITES && getDoesFilePathExist(it.path)) {
-                                favoritesDB.deleteFavoritePath(it.path)
-                                mediaDB.updateFavorite(it.path, false)
+                    val newPaths = HashSet<String>(newMedia.size)
+                    for (item in newMedia) {
+                        if (item is Medium) {
+                            newPaths.add(item.path)
+                        }
+                    }
+                    val pathsToDelete = ArrayList<String>()
+                    for (item in oldMedia) {
+                        val medium = item as? Medium ?: continue
+                        if (!newPaths.contains(medium.path)) {
+                            if (mPath == FAVORITES && getDoesFilePathExist(medium.path)) {
+                                favoritesDB.deleteFavoritePath(medium.path)
+                                mediaDB.updateFavorite(medium.path, false)
                             } else {
-                                mediaDB.deleteMediumPath(it.path)
+                                pathsToDelete.add(medium.path)
                             }
                         }
-                } catch (e: Exception) {
+                    }
+                    pathsToDelete.chunked(DB_DELETE_BATCH_SIZE).forEach { chunk ->
+                        mediaDB.deleteMediaByPaths(chunk)
+                    }
+                } catch (_: Exception) {
                 }
             }
         }
@@ -717,7 +1221,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     }
 
     private fun isDirEmpty(): Boolean {
-        return if (mMedia.isEmpty() && config.filterMedia > 0) {
+        return if (mLegacyMedia.isEmpty() && config.filterMedia > 0) {
             if (mPath != FAVORITES && mPath != RECYCLE_BIN) {
                 deleteDirectoryIfEmpty()
                 deleteDBDirectory()
@@ -747,7 +1251,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         ensureBackgroundThread {
             try {
                 directoryDB.deleteDirPath(mPath)
-            } catch (ignored: Exception) {
+            } catch (_: Exception) {
             }
         }
     }
@@ -775,6 +1279,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
     private fun toggleTemporarilyShowHidden(show: Boolean) {
         mLoadedInitialPhotos = false
         config.temporarilyShowHidden = show
+        resetPagingAndAdapter()
         getMedia()
         refreshMenuItems()
     }
@@ -800,7 +1305,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
             layoutManager.orientation = RecyclerView.VERTICAL
             binding.mediaRefreshLayout.layoutParams = RelativeLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
+                ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
 
@@ -823,40 +1328,63 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         layoutManager.orientation = RecyclerView.VERTICAL
         binding.mediaRefreshLayout.layoutParams = RelativeLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
+            ViewGroup.LayoutParams.MATCH_PARENT
         )
         mZoomListener = null
     }
 
-    private fun handleGridSpacing(media: ArrayList<ThumbnailItem> = mMedia) {
+    private fun handleGridSpacing(media: ArrayList<ThumbnailItem> = mLegacyMedia) {
         val viewType = config.getFolderViewType(if (mShowAll) SHOW_ALL else mPath)
-        if (viewType == VIEW_TYPE_GRID) {
-            val spanCount = config.mediaColumnCnt
-            val spacing = config.thumbnailSpacing
-            val useGridPosition = media.firstOrNull() is ThumbnailSection
-
-            var currentGridDecoration: GridSpacingItemDecoration? = null
-            if (binding.mediaGrid.itemDecorationCount > 0) {
-                currentGridDecoration =
-                    binding.mediaGrid.getItemDecorationAt(0) as GridSpacingItemDecoration
-                currentGridDecoration.items = media
-            }
-
-            val newGridDecoration = GridSpacingItemDecoration(
-                spanCount = spanCount,
-                spacing = spacing,
-                isScrollingHorizontally = config.scrollHorizontally,
-                addSideSpacing = config.fileRoundedCorners,
-                items = media,
-                useGridPosition = useGridPosition
-            )
-            if (currentGridDecoration.toString() != newGridDecoration.toString()) {
-                if (currentGridDecoration != null) {
-                    binding.mediaGrid.removeItemDecoration(currentGridDecoration)
-                }
-                binding.mediaGrid.addItemDecoration(newGridDecoration)
-            }
+        if (viewType != VIEW_TYPE_GRID) {
+            return
         }
+        val spanCount = config.mediaColumnCnt
+        val spacing = config.thumbnailSpacing
+        val scrollHorizontally = config.scrollHorizontally
+        val addSideSpacing = config.fileRoundedCorners
+        val pagingAdapter = getMediaAdapter()?.takeIf { it.usePaging }
+        val useGridPosition = if (pagingAdapter != null) {
+            val effectiveGrouping = MediaPagingQueryBuilder.resolveEffectiveGrouping(
+                config.getFolderGrouping(if (mShowAll) SHOW_ALL else mPath),
+                scrollHorizontally
+            )
+            effectiveGrouping and GROUP_BY_NONE == 0
+        } else {
+            media.firstOrNull() is ThumbnailSection
+        }
+
+        val currentGridDecoration = if (binding.mediaGrid.itemDecorationCount > 0) {
+            binding.mediaGrid.getItemDecorationAt(0) as? GridSpacingItemDecoration
+        } else {
+            null
+        }
+        if (currentGridDecoration != null &&
+            currentGridDecoration.hasSameConfig(
+                spanCount,
+                spacing,
+                scrollHorizontally,
+                addSideSpacing,
+                useGridPosition
+            )
+        ) {
+            currentGridDecoration.items = media
+            currentGridDecoration.itemProvider = pagingAdapter?.let { it::peekItem }
+            return
+        }
+
+        if (currentGridDecoration != null) {
+            binding.mediaGrid.removeItemDecoration(currentGridDecoration)
+        }
+        val newGridDecoration = GridSpacingItemDecoration(
+            spanCount = spanCount,
+            spacing = spacing,
+            isScrollingHorizontally = scrollHorizontally,
+            addSideSpacing = addSideSpacing,
+            items = media,
+            useGridPosition = useGridPosition,
+            itemProvider = pagingAdapter?.let { it::peekItem }
+        )
+        binding.mediaGrid.addItemDecoration(newGridDecoration)
     }
 
     private fun initZoomListener() {
@@ -921,7 +1449,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         handleGridSpacing()
         refreshMenuItems()
         getMediaAdapter()?.apply {
-            notifyItemRangeChanged(0, media.size)
+            notifyItemRangeChanged(0, itemCount)
         }
     }
 
@@ -952,7 +1480,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
                         try {
                             WallpaperManager.getInstance(applicationContext).setBitmap(resource)
                             setResult(RESULT_OK)
-                        } catch (ignored: IOException) {
+                        } catch (_: IOException) {
                         }
 
                         finish()
@@ -983,6 +1511,9 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         Intent(this, ViewPagerActivity::class.java).apply {
             putExtra(SKIP_AUTHENTICATION, shouldSkipAuthentication())
             putExtra(PATH, path)
+            putExtra(DIRECTORY, mPath)
+            putExtra(SEARCH_QUERY, mLastSearchedText)
+            putExtra(RANDOM_SEED, mRandomSeed)
             putExtra(SHOW_ALL, mShowAll)
             putExtra(SHOW_FAVORITES, mPath == FAVORITES)
             putExtra(SHOW_RECYCLE_BIN, mPath == RECYCLE_BIN)
@@ -1004,8 +1535,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
 
     private fun gotMedia(media: ArrayList<ThumbnailItem>, isFromCache: Boolean) {
         mIsGettingMedia = false
-        checkLastMediaChanged()
-        mMedia = media
+        mLegacyMedia = media
 
         runOnUiThread {
             binding.loadingIndicator.hide()
@@ -1020,17 +1550,18 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
             setupAdapter()
         }
 
-        mLatestMediaId = getLatestMediaId()
-        mLatestMediaDateId = getLatestMediaByDateId()
         if (!isFromCache) {
-            val mediaToInsert = mMedia
-                .filter { it is Medium && it.deletedTS == 0L }.map { it as Medium }
-            Thread {
-                try {
-                    mediaDB.insertAll(mediaToInsert)
-                } catch (e: Exception) {
+            val mediaToInsert = mLegacyMedia
+                .filterIsInstance<Medium>()
+                .filter { it.deletedTS == 0L }
+            if (mediaToInsert.isNotEmpty()) {
+                GalleryDispatchers.appScope.launch(GalleryDispatchers.dbWrite) {
+                    try {
+                        mediaDB.upsertMedia(mediaToInsert)
+                    } catch (_: Exception) {
+                    }
                 }
-            }.start()
+            }
         }
     }
 
@@ -1067,7 +1598,7 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
                 filtered.size
             )
             toast(deletingItems)
-            deleteFilteredFiles(filtered)
+            deleteFilteredFiles(filtered, skipRecycleBin)
         }
     }
 
@@ -1075,14 +1606,20 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
         return intent.getBooleanExtra(SKIP_AUTHENTICATION, false)
     }
 
-    private fun deleteFilteredFiles(filtered: ArrayList<FileDirItem>) {
+    private fun deleteFilteredFiles(filtered: ArrayList<FileDirItem>, skipRecycleBin: Boolean = false) {
         deleteFiles(filtered) {
             if (!it) {
                 toast(org.fossify.commons.R.string.unknown_error_occurred)
                 return@deleteFiles
             }
 
-            mMedia.removeAll { filtered.map { it.path }.contains((it as? Medium)?.path) }
+            if (mUsingPaging) {
+                deletePagedMediaFromDb(filtered, skipRecycleBin)
+                return@deleteFiles
+            }
+
+            val deletedPaths = filtered.mapTo(HashSet(filtered.size)) { it.path }
+            mLegacyMedia.removeAll { deletedPaths.contains((it as? Medium)?.path) }
 
             ensureBackgroundThread {
                 val useRecycleBin = config.useRecycleBin
@@ -1093,10 +1630,38 @@ class MediaActivity : SimpleActivity(), MediaOperationsListener {
                 }
             }
 
-            if (mMedia.isEmpty()) {
+            if (mLegacyMedia.isEmpty()) {
                 deleteDirectoryIfEmpty()
                 deleteDBDirectory()
                 finish()
+            }
+        }
+    }
+
+    private fun deletePagedMediaFromDb(filtered: ArrayList<FileDirItem>, skipRecycleBin: Boolean) {
+        GalleryDispatchers.appScope.launch(GalleryDispatchers.dbWrite) {
+            val useRecycleBin = config.useRecycleBin
+            val binDir = recycleBinPath
+            val pathsToDelete = filtered
+                .filter { item -> item.path.startsWith(binDir) || !useRecycleBin || skipRecycleBin }
+                .map { item -> item.path.replaceFirst(binDir, RECYCLE_BIN) }
+            if (pathsToDelete.isNotEmpty()) {
+                try {
+                    mediaDB.deleteMediaByPathsBatched(pathsToDelete)
+                } catch (_: Exception) {
+                }
+            }
+            if (!mShowAll && mPath != FAVORITES && mPath != RECYCLE_BIN) {
+                val remaining = safeCountMedia(
+                    MediaPagingQueryBuilder.buildPagedSql(buildCurrentMediaQuerySpec(emptyList()))
+                )
+                if (remaining == 0) {
+                    withContext(Dispatchers.Main) {
+                        deleteDirectoryIfEmpty()
+                        deleteDBDirectory()
+                        finish()
+                    }
+                }
             }
         }
     }

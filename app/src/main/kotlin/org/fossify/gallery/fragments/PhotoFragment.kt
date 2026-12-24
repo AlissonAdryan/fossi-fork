@@ -1,26 +1,26 @@
 package org.fossify.gallery.fragments
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Color
-import android.graphics.Matrix
-import android.graphics.drawable.BitmapDrawable
+import android.graphics.ImageDecoder as AndroidImageDecoder
+import android.graphics.drawable.Animatable
+import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
-import android.graphics.drawable.PictureDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
-import androidx.core.graphics.drawable.toBitmapOrNull
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat.Type
 import androidx.core.view.updateLayoutParams
@@ -30,6 +30,7 @@ import androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_90
 import androidx.exifinterface.media.ExifInterface.ORIENTATION_TRANSPOSE
 import androidx.exifinterface.media.ExifInterface.ORIENTATION_TRANSVERSE
 import androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION
+import androidx.lifecycle.lifecycleScope
 import com.alexvasilkov.gestures.GestureController
 import com.alexvasilkov.gestures.State
 import com.bumptech.glide.Glide
@@ -48,12 +49,10 @@ import com.davemorrissey.labs.subscaleview.ImageRegionDecoder
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import com.github.penfeizhou.animation.apng.APNGDrawable
 import com.github.penfeizhou.animation.avif.AVIFDrawable
-import com.github.penfeizhou.animation.webp.WebPDrawable
-import com.squareup.picasso.Callback
-import com.squareup.picasso.Picasso
 import it.sephiroth.android.library.exif2.ExifInterface
-import org.apache.sanselan.common.byteSources.ByteSourceInputStream
-import org.apache.sanselan.formats.jpeg.JpegImageParser
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.fossify.commons.extensions.beGone
 import org.fossify.commons.extensions.beVisible
 import org.fossify.commons.extensions.beVisibleIf
@@ -71,11 +70,9 @@ import org.fossify.commons.extensions.portrait
 import org.fossify.commons.extensions.realScreenSize
 import org.fossify.commons.extensions.toast
 import org.fossify.commons.helpers.DEFAULT_ANIMATION_DURATION
-import org.fossify.commons.helpers.ensureBackgroundThread
 import org.fossify.commons.helpers.isRPlus
 import org.fossify.gallery.R
 import org.fossify.gallery.activities.BaseViewerActivity
-import org.fossify.gallery.activities.PhotoActivity
 import org.fossify.gallery.activities.PhotoVideoActivity
 import org.fossify.gallery.activities.ViewPagerActivity
 import org.fossify.gallery.adapters.PortraitPhotosAdapter
@@ -84,6 +81,8 @@ import org.fossify.gallery.extensions.config
 import org.fossify.gallery.extensions.getBottomActionsHeight
 import org.fossify.gallery.extensions.sendFakeClick
 import org.fossify.gallery.helpers.ColorModeHelper
+import org.fossify.gallery.helpers.DeviceTierProfile
+import org.fossify.gallery.helpers.GalleryDispatchers
 import org.fossify.gallery.helpers.HIGH_TILE_DPI
 import org.fossify.gallery.helpers.LOW_TILE_DPI
 import org.fossify.gallery.helpers.MAX_ZOOM_EQUALITY_TOLERANCE
@@ -94,7 +93,6 @@ import org.fossify.gallery.helpers.PicassoRegionDecoder
 import org.fossify.gallery.helpers.SHOULD_INIT_FRAGMENT
 import org.fossify.gallery.helpers.WEIRD_TILE_DPI
 import org.fossify.gallery.models.Medium
-import org.fossify.gallery.svg.SvgSoftwareLayerSetter
 import pl.droidsonroids.gif.InputSource
 import java.io.File
 import java.io.FileOutputStream
@@ -102,33 +100,44 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ceil
 
+@Suppress("TooManyFunctions")
 class PhotoFragment : ViewPagerFragment() {
-    private val DEFAULT_DOUBLE_TAP_ZOOM = 2f
-    private val ZOOMABLE_VIEW_LOAD_DELAY = 100L
-    private val SAME_ASPECT_RATIO_THRESHOLD = 0.01
-
-    // devices with good displays, but the rest of the hardware not good enough for them
-    private val WEIRD_DEVICES = arrayListOf(
-        "motorola xt1685",
-        "google nexus 5x"
-    )
+    companion object {
+        private const val DEFAULT_DOUBLE_TAP_ZOOM = 2f
+        private const val ZOOMABLE_VIEW_LOAD_DELAY = 100L
+        private const val SAME_ASPECT_RATIO_THRESHOLD = 0.01
+        private const val GIF_RESET_DELAY_MS = 50L
+        private const val STRIPE_SNAP_DELAY_MS = 100L
+        private const val INSTANT_SWITCH_DIVISOR = 7
+        private const val HIGH_DPI_THRESHOLD = 400
+        private const val NORMAL_DPI_THRESHOLD = 300
+        private const val MAX_SUBSAMPLING_SCALE = 10f
+        private const val QUARTER_TURN_DEGREES = 90
+        private const val HALF_TURN_DEGREES = 180
+        private const val THREE_QUARTER_TURN_DEGREES = 270
+        private const val FULL_TURN_DEGREES = 360
+        private val WEIRD_DEVICES = arrayListOf("motorola xt1685", "google nexus 5x")
+    }
 
     var mCurrentRotationDegrees = 0
     private var mIsFragmentVisible = false
     private var mIsFullscreen = false
     private var mWasInit = false
-    private var mIsPanorama = false
-    private var mIsSubsamplingVisible = false    // checking view.visibility is unreliable, use an extra variable for it
+    private var mIsSubsamplingVisible = false
     private var mShouldResetImage = false
     private var mCurrentPortraitPhotoPath = ""
     private var mOriginalPath = ""
     private var mImageOrientation = -1
-    private var mLoadZoomableViewHandler = Handler()
+    private var mLoadZoomableViewHandler = Handler(Looper.getMainLooper())
     private var mScreenWidth = 0
     private var mScreenHeight = 0
     private var mCurrentGestureViewZoom = 1f
     private var mInitialZoom = 1f
     private var mHasInitialZoom = false
+    private var mLastDetectedColorMode = ActivityInfo.COLOR_MODE_DEFAULT
+    private var mAnimatedDrawable: AnimatedImageDrawable? = null
+    private var mLegacyAnimatable: Animatable? = null
+    private var mSwipeContainer: ViewGroup? = null
 
     private var mStoredShowExtendedDetails = false
     private var mStoredHideExtendedDetails = false
@@ -140,12 +149,10 @@ class PhotoFragment : ViewPagerFragment() {
     private lateinit var binding: PagerPhotoItemBinding
     private lateinit var mMedium: Medium
 
+    @Suppress("DEPRECATION")
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
-        val context = requireContext()
-        val activity = requireActivity()
         val arguments = requireArguments()
-
         binding = PagerPhotoItemBinding.inflate(inflater, container, false)
         mView = binding.root
         if (!arguments.getBoolean(SHOULD_INIT_FRAGMENT, true)) {
@@ -154,7 +161,46 @@ class PhotoFragment : ViewPagerFragment() {
 
         mMedium = arguments.getSerializable(MEDIUM) as Medium
         mOriginalPath = mMedium.path
+        mSwipeContainer = findSwipeContainer(container)
 
+        setupViews(mSwipeContainer)
+        checkScreenDimensions()
+        storeStateVariables()
+
+        mIsFullscreen = listener?.isFullScreen() == true
+        if (mIsFullscreen) {
+            binding.bottomActionsDummy.beGone()
+        }
+        updateInstantSwitchWidths()
+        return mView
+    }
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+        if (!::mMedium.isInitialized) {
+            return
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
+            val resolvedOk = withContext(GalleryDispatchers.ioMediaStore) {
+                resolveContentUriIfNeeded()
+            }
+            if (!isAdded || this@PhotoFragment.view == null) {
+                return@launch
+            }
+            if (!resolvedOk) {
+                activity?.toast(org.fossify.commons.R.string.unknown_error_occurred)
+                return@launch
+            }
+            loadImage()
+            initExtendedDetails()
+            mWasInit = true
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupViews(swipeContainer: ViewGroup?) {
+        val context = requireContext()
+        val activity = requireActivity()
         binding.apply {
             subsamplingView.setOnClickListener { photoClicked() }
             gesturesView.setOnClickListener { photoClicked() }
@@ -163,26 +209,24 @@ class PhotoFragment : ViewPagerFragment() {
             instantNextItem.setOnClickListener { listener?.goToNextItem() }
             panoramaOutline.setOnClickListener { openPanorama() }
 
-            instantPrevItem.parentView = container
-            instantNextItem.parentView = container
+            instantPrevItem.parentView = swipeContainer
+            instantNextItem.parentView = swipeContainer
 
-            photoBrightnessController.initialize(activity, slideInfo, true, container, singleTap = { x, y ->
-                mView.apply {
-                    if (subsamplingView.isVisible()) {
-                        subsamplingView.sendFakeClick(x, y)
-                    } else {
-                        gesturesView.sendFakeClick(x, y)
-                    }
+            photoBrightnessController.initialize(activity, slideInfo, true, swipeContainer, singleTap = { x, y ->
+                if (subsamplingView.isVisible()) {
+                    subsamplingView.sendFakeClick(x, y)
+                } else {
+                    gesturesView.sendFakeClick(x, y)
                 }
             })
 
-            gifView.setOnTouchListener { v, event ->
+            gifView.setOnTouchListener { _, event ->
                 if (context.config.allowDownGesture && gifViewFrame.controller.state.zoom == 1f) handleEvent(event)
                 false
             }
 
             setupGesturesViewStateListener()
-            gesturesView.setOnTouchListener { v, event ->
+            gesturesView.setOnTouchListener { _, event ->
                 val allowDownGesture = context.config.allowDownGesture
                 if (allowDownGesture && abs(mCurrentGestureViewZoom - mInitialZoom) < MAX_ZOOM_EQUALITY_TOLERANCE) {
                     handleEvent(event)
@@ -190,7 +234,7 @@ class PhotoFragment : ViewPagerFragment() {
                 false
             }
 
-            subsamplingView.setOnTouchListener { v, event ->
+            subsamplingView.setOnTouchListener { _, event ->
                 if (subsamplingView.isZoomedOut() && context.config.allowDownGesture) handleEvent(event)
                 false
             }
@@ -203,123 +247,123 @@ class PhotoFragment : ViewPagerFragment() {
             }
             insets
         }
+    }
 
-        checkScreenDimensions()
-        storeStateVariables()
-        if (!mIsFragmentVisible && activity is PhotoActivity) {
-            mIsFragmentVisible = true
+    private fun resolveContentUriIfNeeded(): Boolean {
+        val ctx = context?.applicationContext ?: return false
+        if (!mMedium.path.startsWith("content://") || mMedium.path.startsWith("content://mms/")) {
+            return true
         }
+        val uri = Uri.parse(mOriginalPath)
+        mMedium.path = ctx.getRealPathFromURI(uri) ?: mMedium.path
+        if (isRPlus() && !isExternalStorageManager() && mMedium.path.startsWith("/storage/") && mMedium.isHidden()) {
+            mMedium.path = mOriginalPath
+        }
+        if (mMedium.path.isNotEmpty()) {
+            return true
+        }
+        return copyContentUriToCache(ctx, uri)
+    }
 
-        if (mMedium.path.startsWith("content://") && !mMedium.path.startsWith("content://mms/")) {
-            mMedium.path = requireContext().getRealPathFromURI(Uri.parse(mOriginalPath)) ?: mMedium.path
-            if (isRPlus() && !isExternalStorageManager() && mMedium.path.startsWith("/storage/") && mMedium.isHidden()) {
-                mMedium.path = mOriginalPath
-            }
-
-            if (mMedium.path.isEmpty()) {
-                var out: FileOutputStream? = null
-                try {
-                    var inputStream = requireContext().contentResolver.openInputStream(Uri.parse(mOriginalPath))
-                    val exif = ExifInterface()
-                    exif.readExif(inputStream, ExifInterface.Options.OPTION_ALL)
-                    val tag = exif.getTag(ExifInterface.TAG_ORIENTATION)
-                    val orientation = tag?.getValueAsInt(-1) ?: -1
-                    inputStream = requireContext().contentResolver.openInputStream(Uri.parse(mOriginalPath))
-                    val original = BitmapFactory.decodeStream(inputStream)
-                    val rotated = rotateViaMatrix(original, orientation)
-                    exif.setTagValue(ExifInterface.TAG_ORIENTATION, 1)
-                    exif.removeCompressedThumbnail()
-
-                    val file = File(requireContext().externalCacheDir, Uri.parse(mOriginalPath).lastPathSegment)
-                    out = FileOutputStream(file)
-                    rotated.compress(Bitmap.CompressFormat.JPEG, 100, out)
-                    mMedium.path = file.absolutePath
-                } catch (e: Exception) {
-                    requireActivity().toast(org.fossify.commons.R.string.unknown_error_occurred)
-                    return mView
-                } finally {
-                    out?.close()
+    private fun copyContentUriToCache(ctx: Context, uri: Uri): Boolean {
+        return try {
+            val cacheDir = ctx.externalCacheDir ?: ctx.cacheDir
+            val name = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                ?: "temp_${System.currentTimeMillis()}"
+            val target = File(cacheDir, name)
+            ctx.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(target).use { output ->
+                    input.copyTo(output)
                 }
-            }
+            } ?: return false
+            mMedium.path = target.absolutePath
+            true
+        } catch (_: Exception) {
+            false
         }
-
-        mIsFullscreen = listener?.isFullScreen() == true
-        if (mIsFullscreen) {
-            binding.bottomActionsDummy.beGone()
-        }
-        loadImage()
-        initExtendedDetails()
-        mWasInit = true
-        updateInstantSwitchWidths()
-
-        // TODO: Implement panorama using a FOSS library
-        // ensureBackgroundThread {
-        //      checkIfPanorama()
-        // }
-
-        return mView
     }
 
     override fun onPause() {
         super.onPause()
+        mIsFragmentVisible = false
+        stopAnimations()
+        hideZoomableView()
+        mLoadZoomableViewHandler.removeCallbacksAndMessages(null)
         activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        ColorModeHelper.resetColorMode(activity)
         storeStateVariables()
     }
 
     override fun onResume() {
         super.onResume()
+        mIsFragmentVisible = true
+        if (!::mMedium.isInitialized) {
+            return
+        }
         val config = requireContext().config
-        if (mWasInit && (config.showExtendedDetails != mStoredShowExtendedDetails || config.extendedDetails != mStoredExtendedDetails)) {
-            initExtendedDetails()
-        }
-
         if (mWasInit) {
-            if (config.allowZoomingImages != mStoredAllowDeepZoomableImages || config.showHighestQuality != mStoredShowHighestQuality) {
-                mIsSubsamplingVisible = false
-                binding.subsamplingView.beGone()
-                loadImage()
-            } else if (mMedium.isGIF()) {
-                loadGif()
-            } else if (mIsSubsamplingVisible && mShouldResetImage) {
-                binding.subsamplingView.onGlobalLayout {
-                    binding.subsamplingView.resetView()
-                }
-            }
-            mShouldResetImage = false
+            handleResumeReload(config)
         }
 
-        val keepScreenOn = config.keepScreenOn
-        val allowPhotoGestures = config.allowPhotoGestures
-        val allowInstantChange = config.allowInstantChange
-
+        startAnimationsIfVisible()
         binding.apply {
-            photoBrightnessController.beVisibleIf(allowPhotoGestures)
-            instantPrevItem.beVisibleIf(allowInstantChange)
-            instantNextItem.beVisibleIf(allowInstantChange)
+            photoBrightnessController.beVisibleIf(config.allowPhotoGestures)
+            instantPrevItem.beVisibleIf(config.allowInstantChange)
+            instantNextItem.beVisibleIf(config.allowInstantChange)
         }
-
-        if (keepScreenOn) {
+        if (config.keepScreenOn) {
             activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
-
-        reapplyColorModeIfNeeded()
+        restoreColorMode()
         storeStateVariables()
     }
 
-    override fun onDestroyView() {
-        super.onDestroyView()
-        if (activity?.isDestroyed == false) {
-            binding.subsamplingView.recycle()
+    private fun handleResumeReload(config: org.fossify.gallery.helpers.Config) {
+        if (config.showExtendedDetails != mStoredShowExtendedDetails || config.extendedDetails != mStoredExtendedDetails) {
+            initExtendedDetails()
+        }
+        val settingsChanged = config.allowZoomingImages != mStoredAllowDeepZoomableImages ||
+            config.showHighestQuality != mStoredShowHighestQuality
+        if (settingsChanged) {
+            mIsSubsamplingVisible = false
+            binding.subsamplingView.beGone()
+            loadImage()
+        } else {
+            restoreVisibleContentOnResume()
+        }
+        mShouldResetImage = false
+    }
 
+    private fun hasAnimatedDrawable(): Boolean = mAnimatedDrawable != null || mLegacyAnimatable != null
+
+    private fun restoreVisibleContentOnResume() {
+        val isAnimatedType = mMedium.isGIF() || mMedium.isApng() || mMedium.isAvif()
+        val isAnimated = isAnimatedType || hasAnimatedDrawable()
+        val needsGifReload = mMedium.isGIF() && mAnimatedDrawable == null && binding.gifViewFrame.isVisible()
+        val needsBitmapReload = binding.gesturesView.drawable == null && !mIsSubsamplingVisible && !isAnimated
+        when {
+            needsGifReload -> loadGif()
+            needsBitmapReload -> loadBitmap()
+            mIsSubsamplingVisible && mShouldResetImage -> {
+                binding.subsamplingView.onGlobalLayout { binding.subsamplingView.resetView() }
+            }
+            !isAnimated && !mIsSubsamplingVisible -> scheduleZoomableView()
+        }
+    }
+
+    override fun onDestroyView() {
+        stopAnimations()
+        mAnimatedDrawable = null
+        mLegacyAnimatable = null
+        mLoadZoomableViewHandler.removeCallbacksAndMessages(null)
+        if (::binding.isInitialized && activity?.isDestroyed == false) {
+            binding.subsamplingView.recycle()
             try {
-                if (context != null) {
-                    Glide.with(requireContext()).clear(binding.gesturesView)
-                }
-            } catch (ignored: Exception) {
+                context?.let { Glide.with(it).clear(binding.gesturesView) }
+            } catch (_: Exception) {
             }
         }
-
-        mLoadZoomableViewHandler.removeCallbacksAndMessages(null)
+        super.onDestroyView()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -327,39 +371,26 @@ class PhotoFragment : ViewPagerFragment() {
         if (!mWasInit) {
             return
         }
-
-        // avoid GIFs being skewed, played in wrong aspect ratio
         if (mMedium.isGIF()) {
             mView.onGlobalLayout {
                 if (activity != null) {
                     measureScreen()
-                    Handler().postDelayed({
-                        binding.gifViewFrame.controller.resetState()
-                        loadGif()
-                    }, 50)
+                    mLoadZoomableViewHandler.postDelayed({
+                        if (isAdded && view != null) {
+                            binding.gifViewFrame.controller.resetState()
+                            loadGif()
+                        }
+                    }, GIF_RESET_DELAY_MS)
                 }
             }
         } else {
             hideZoomableView()
             loadImage()
         }
-
         measureScreen()
         initExtendedDetails()
         updateInstantSwitchWidths()
         mShouldResetImage = true
-    }
-
-    override fun setMenuVisibility(menuVisible: Boolean) {
-        super.setMenuVisibility(menuVisible)
-        mIsFragmentVisible = menuVisible
-        if (mWasInit) {
-            val isNotAnimatedContent =
-                !mMedium.isGIF() && !mMedium.isApng() && !mMedium.isAvif() && !mMedium.isWebP()
-            if (isNotAnimatedContent) {
-                photoFragmentVisibilityChanged(menuVisible)
-            }
-        }
     }
 
     private fun storeStateVariables() {
@@ -378,6 +409,7 @@ class PhotoFragment : ViewPagerFragment() {
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun measureScreen() {
         val metrics = DisplayMetrics()
         activity?.windowManager?.defaultDisplay?.getRealMetrics(metrics)
@@ -385,149 +417,181 @@ class PhotoFragment : ViewPagerFragment() {
         mScreenHeight = metrics.heightPixels
     }
 
-    private fun photoFragmentVisibilityChanged(isVisible: Boolean) {
-        if (isVisible) {
-            applyProperColorMode(binding.gesturesView.drawable)
-            scheduleZoomableView()
-        } else {
-            hideZoomableView()
-            ColorModeHelper.resetColorMode(activity)
-        }
-    }
-
     private fun degreesForRotation(orientation: Int) = when (orientation) {
-        ORIENTATION_ROTATE_270, ORIENTATION_TRANSPOSE -> 270
-        ORIENTATION_ROTATE_180 -> 180
-        ORIENTATION_ROTATE_90, ORIENTATION_TRANSVERSE -> 90
+        ORIENTATION_ROTATE_270, ORIENTATION_TRANSPOSE -> THREE_QUARTER_TURN_DEGREES
+        ORIENTATION_ROTATE_180 -> HALF_TURN_DEGREES
+        ORIENTATION_ROTATE_90, ORIENTATION_TRANSVERSE -> QUARTER_TURN_DEGREES
         else -> 0
-    }
-
-    private fun rotateViaMatrix(original: Bitmap, orientation: Int): Bitmap {
-        val degrees = degreesForRotation(orientation).toFloat()
-        return if (degrees == 0f) {
-            original
-        } else {
-            val matrix = Matrix()
-            matrix.setRotate(degrees)
-            Bitmap.createBitmap(original, 0, 0, original.width, original.height, matrix, true)
-        }
     }
 
     private fun loadImage() {
         mHasInitialZoom = false
         checkScreenDimensions()
-
-        if (mMedium.isPortrait() && context != null) {
-            showPortraitStripe()
-        }
-
-        ensureBackgroundThread {
-            mImageOrientation = getImageOrientation()
-            activity?.runOnUiThread {
-                when {
-                    mMedium.isGIF() -> loadGif()
-                    mMedium.isSVG() -> loadSVG()
-                    mMedium.isApng() -> loadAPNG()
-                    mMedium.isAvif() -> loadAVIF()
-                    else -> loadBitmap()
+        viewLifecycleOwner.lifecycleScope.launch {
+            if (mMedium.isPortrait()) {
+                loadPortraitStripeAsync()
+                if (!isAdded || view == null) {
+                    return@launch
                 }
+            }
+            mImageOrientation = withContext(GalleryDispatchers.ioMediaStore) {
+                getImageOrientation()
+            }
+            if (!isAdded || view == null) {
+                return@launch
+            }
+            when {
+                mMedium.isGIF() -> loadGif()
+                mMedium.isSVG() -> loadSVG()
+                mMedium.isApng() -> loadAPNG()
+                mMedium.isAvif() -> loadAVIF()
+                else -> loadBitmap()
             }
         }
     }
 
     private fun loadGif() {
-        try {
-            val pathToLoad = getPathToLoad(mMedium)
-            val source = if (pathToLoad.startsWith("content://") || pathToLoad.startsWith("file://")) {
-                InputSource.UriSource(requireContext().contentResolver, Uri.parse(pathToLoad))
-            } else {
-                InputSource.FileSource(pathToLoad)
-            }
+        val pathToLoad = getPathToLoad(mMedium)
+        decodeWithImageDecoderAsync(
+            path = pathToLoad,
+            addZoomableView = false,
+            onFailure = { loadGifLegacy(pathToLoad) }
+        )
+    }
 
-            binding.apply {
-                gesturesView.beGone()
-                gifViewFrame.beVisible()
-                ensureBackgroundThread {
-                    gifView.setInputSource(source)
+    private fun loadGifLegacy(pathToLoad: String) {
+        val appContext = context?.applicationContext ?: return
+        binding.gesturesView.beGone()
+        binding.gifViewFrame.beVisible()
+        viewLifecycleOwner.lifecycleScope.launch(GalleryDispatchers.ioMediaStore) {
+            try {
+                val source = if (pathToLoad.startsWith("content://") || pathToLoad.startsWith("file://")) {
+                    InputSource.UriSource(appContext.contentResolver, Uri.parse(pathToLoad))
+                } else {
+                    InputSource.FileSource(pathToLoad)
+                }
+                binding.gifView.setInputSource(source)
+            } catch (_: Throwable) {
+                withContext(Dispatchers.Main) {
+                    if (isAdded && view != null) {
+                        loadWithGlide(pathToLoad, addZoomableView = false)
+                    }
                 }
             }
-        } catch (e: Exception) {
-            loadBitmap()
-        } catch (e: OutOfMemoryError) {
-            loadBitmap()
         }
     }
 
     private fun loadSVG() {
-        if (context != null) {
-            Glide.with(requireContext())
-                .`as`(PictureDrawable::class.java)
-                .listener(SvgSoftwareLayerSetter())
-                .load(mMedium.path)
-                .into(binding.gesturesView)
-        }
+        val ctx = context ?: return
+        val options = RequestOptions().diskCacheStrategy(DiskCacheStrategy.NONE)
+        Glide.with(ctx)
+            .asBitmap()
+            .load(mMedium.path)
+            .apply(options)
+            .into(binding.gesturesView)
     }
 
     private fun loadAPNG() {
-        if (context != null) {
-            val drawable = APNGDrawable.fromFile(mMedium.path)
-            binding.gesturesView.setImageDrawable(drawable)
+        val path = mMedium.path
+        viewLifecycleOwner.lifecycleScope.launch {
+            val drawable = withContext(GalleryDispatchers.ioMediaStore) {
+                try {
+                    APNGDrawable.fromFile(path)
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+            if (!isAdded || view == null) {
+                return@launch
+            }
+            if (drawable == null) {
+                loadWithGlide(path, addZoomableView = false)
+            } else {
+                bindLegacyAnimatedDrawable(drawable)
+            }
         }
     }
 
     private fun loadAVIF() {
-        if (context != null) {
-            val drawable = AVIFDrawable.fromFile(mMedium.path)
-            if (drawable.intrinsicWidth == 0 || drawable.intrinsicHeight == 0) {
-                loadBitmap()
-                return
+        val path = mMedium.path
+        viewLifecycleOwner.lifecycleScope.launch {
+            val drawable = withContext(GalleryDispatchers.ioMediaStore) {
+                try {
+                    AVIFDrawable.fromFile(path)?.takeIf { it.intrinsicWidth > 0 && it.intrinsicHeight > 0 }
+                } catch (_: Throwable) {
+                    null
+                }
             }
+            if (!isAdded || view == null) {
+                return@launch
+            }
+            if (drawable == null) {
+                loadWithGlide(path, addZoomableView = false)
+            } else {
+                bindLegacyAnimatedDrawable(drawable)
+            }
+        }
+    }
 
-            binding.gesturesView.setImageDrawable(drawable)
+    private fun bindLegacyAnimatedDrawable(drawable: Drawable) {
+        stopAnimations()
+        binding.gifViewFrame.beGone()
+        binding.gesturesView.rotation = 0f
+        binding.gesturesView.beVisible()
+        binding.gesturesView.setImageDrawable(drawable)
+        val animatable = drawable as? Animatable
+        mLegacyAnimatable = animatable
+        if (mIsFragmentVisible) {
+            animatable?.start()
+        } else {
+            animatable?.stop()
         }
     }
 
     private fun loadBitmap(addZoomableView: Boolean = true) {
         mHasInitialZoom = false
-        if (context == null) return
+        if (context == null) {
+            return
+        }
         val path = getFilePathToShow()
-        if (path.isWebP()) {
-            val drawable = WebPDrawable.fromFile(path)
-            if (drawable.intrinsicWidth == 0) {
-                loadWithGlide(path, addZoomableView)
-            } else {
-                binding.gesturesView.setImageDrawable(drawable)
-            }
+        if (path.isWebP() && mCurrentRotationDegrees == 0) {
+            decodeWithImageDecoderAsync(
+                path = path,
+                addZoomableView = addZoomableView,
+                onFailure = { loadWithGlide(path, addZoomableView) }
+            )
         } else {
             loadWithGlide(path, addZoomableView)
         }
     }
 
     private fun loadWithGlide(path: String, addZoomableView: Boolean) {
+        val ctx = context ?: return
         val priority = if (mIsFragmentVisible) Priority.IMMEDIATE else Priority.NORMAL
         val options = RequestOptions()
             .signature(mMedium.getKey())
             .format(DecodeFormat.PREFER_ARGB_8888)
             .priority(priority)
-            .diskCacheStrategy(DiskCacheStrategy.RESOURCE)
+            .diskCacheStrategy(DiskCacheStrategy.NONE)
             .fitCenter()
-            .run {
-                if (mCurrentRotationDegrees != 0) {
-                    transform(Rotate(mCurrentRotationDegrees))
-                        .diskCacheStrategy(DiskCacheStrategy.NONE)
-                } else {
-                    this
-                }
-            }
+            .run { if (mCurrentRotationDegrees != 0) transform(Rotate(mCurrentRotationDegrees)) else this }
 
-        Glide.with(requireContext())
+        binding.gifViewFrame.beGone()
+        binding.gesturesView.rotation = 0f
+        binding.gesturesView.beVisible()
+        Glide.with(ctx)
             .load(path)
             .apply(options)
             .listener(object : RequestListener<Drawable> {
-                override fun onLoadFailed(e: GlideException?, model: Any?, target: Target<Drawable>, isFirstResource: Boolean): Boolean {
+                override fun onLoadFailed(
+                    e: GlideException?,
+                    model: Any?,
+                    target: Target<Drawable>,
+                    isFirstResource: Boolean
+                ): Boolean {
                     resetColorModeIfVisible()
-                    if (activity != null && !activity!!.isDestroyed && !activity!!.isFinishing) {
-                        tryLoadingWithPicasso(addZoomableView)
+                    if (isAdded && activity?.isDestroyed == false && activity?.isFinishing == false) {
+                        decodeWithImageDecoderAsync(path, addZoomableView, onFailure = { showLoadErrorOrFallback() })
                     }
                     return false
                 }
@@ -541,7 +605,8 @@ class PhotoFragment : ViewPagerFragment() {
                 ): Boolean {
                     applyProperColorMode(resource)
                     val allowZoomingImages = context?.config?.allowZoomingImages ?: true
-                    binding.gesturesView.controller.settings.isZoomEnabled = mMedium.isRaw() || mCurrentRotationDegrees != 0 || allowZoomingImages == false
+                    binding.gesturesView.controller.settings.isZoomEnabled =
+                        mMedium.isRaw() || mCurrentRotationDegrees != 0 || !allowZoomingImages
                     if (mIsFragmentVisible && addZoomableView) {
                         scheduleZoomableView()
                     }
@@ -550,49 +615,114 @@ class PhotoFragment : ViewPagerFragment() {
             }).into(binding.gesturesView)
     }
 
-    private fun tryLoadingWithPicasso(addZoomableView: Boolean) {
-        var pathToLoad = if (getFilePathToShow().startsWith("content://")) getFilePathToShow() else "file://${getFilePathToShow()}"
-        pathToLoad = pathToLoad.replace("%", "%25").replace("#", "%23")
+    private fun decodeWithImageDecoderAsync(
+        path: String,
+        addZoomableView: Boolean,
+        onFailure: () -> Unit
+    ) {
+        val appContext = context?.applicationContext ?: return
+        val maxSide = DeviceTierProfile.maxTileSizePx
+        val targetWidth = mScreenWidth.coerceIn(1, maxSide)
+        val targetHeight = mScreenHeight.coerceIn(1, maxSide)
+        val rotationDegrees = mCurrentRotationDegrees
 
-        try {
-            val picasso = Picasso.get()
-                .load(pathToLoad)
-                .centerInside()
-                .stableKey(mMedium.getSignature())
-                .resize(mScreenWidth, mScreenHeight)
-
-            if (mCurrentRotationDegrees != 0) {
-                picasso.rotate(mCurrentRotationDegrees.toFloat())
-            } else {
-                degreesForRotation(mImageOrientation).toFloat()
+        viewLifecycleOwner.lifecycleScope.launch {
+            val decoded = withContext(GalleryDispatchers.ioMediaStore) {
+                decodeDrawableSafe(appContext, path, targetWidth, targetHeight)
             }
+            if (!isAdded || view == null) {
+                return@launch
+            }
+            if (decoded != null) {
+                applyImageDecoderDrawable(decoded, rotationDegrees, addZoomableView)
+            } else {
+                onFailure()
+            }
+        }
+    }
 
-            picasso.into(binding.gesturesView, object : Callback {
-                override fun onSuccess() {
-                    applyProperColorMode(binding.gesturesView.drawable)
-                    binding.gesturesView.controller.settings.isZoomEnabled =
-                        mMedium.isRaw() || mCurrentRotationDegrees != 0 || context?.config?.allowZoomingImages == false
-                    if (mIsFragmentVisible && addZoomableView) {
-                        scheduleZoomableView()
-                    }
-                }
+    private fun decodeDrawableSafe(
+        appContext: Context,
+        path: String,
+        targetWidth: Int,
+        targetHeight: Int
+    ): Drawable? {
+        return try {
+            val source = if (path.startsWith("content://")) {
+                AndroidImageDecoder.createSource(appContext.contentResolver, Uri.parse(path))
+            } else {
+                AndroidImageDecoder.createSource(File(path))
+            }
+            AndroidImageDecoder.decodeDrawable(source) { decoder, info, _ ->
+                val srcW = info.size.width.coerceAtLeast(1)
+                val srcH = info.size.height.coerceAtLeast(1)
+                val scale = minOf(targetWidth.toFloat() / srcW, targetHeight.toFloat() / srcH, 1f)
+                decoder.setTargetSize(
+                    (srcW * scale).toInt().coerceAtLeast(1),
+                    (srcH * scale).toInt().coerceAtLeast(1)
+                )
+                decoder.allocator = AndroidImageDecoder.ALLOCATOR_DEFAULT
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
-                override fun onError(e: Exception?) {
-                    resetColorModeIfVisible()
-                    if (mMedium.path != mOriginalPath) {
-                        mMedium.path = mOriginalPath
-                        loadImage()
-                        // TODO: Implement panorama using a FOSS library
-                        // checkIfPanorama()
-                    } else {
-                        binding.errorMessageHolder.errorMessage.apply {
-                            setTextColor(if (context.config.blackBackground) Color.WHITE else context.getProperTextColor())
-                            fadeIn()
-                        }
-                    }
-                }
-            })
-        } catch (ignored: Exception) {
+    private fun applyImageDecoderDrawable(
+        decoded: Drawable,
+        rotationDegrees: Int,
+        addZoomableView: Boolean
+    ) {
+        stopAnimations()
+        binding.gifViewFrame.beGone()
+        binding.gesturesView.beVisible()
+        binding.gesturesView.setImageDrawable(decoded)
+        binding.gesturesView.rotation = rotationDegrees.toFloat()
+
+        if (decoded is AnimatedImageDrawable) {
+            decoded.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+            mAnimatedDrawable = decoded
+            binding.gesturesView.controller.settings.isZoomEnabled = true
+            if (mIsFragmentVisible) {
+                decoded.start()
+            } else {
+                decoded.stop()
+            }
+            return
+        }
+
+        applyProperColorMode(decoded)
+        val allowZoomingImages = context?.config?.allowZoomingImages ?: true
+        binding.gesturesView.controller.settings.isZoomEnabled =
+            mMedium.isRaw() || mCurrentRotationDegrees != 0 || !allowZoomingImages
+        if (mIsFragmentVisible && addZoomableView) {
+            scheduleZoomableView()
+        }
+    }
+
+    private fun showLoadErrorOrFallback() {
+        resetColorModeIfVisible()
+        if (mMedium.path != mOriginalPath) {
+            mMedium.path = mOriginalPath
+            loadImage()
+        } else {
+            val ctx = context ?: return
+            binding.errorMessageHolder.errorMessage.apply {
+                setTextColor(if (ctx.config.blackBackground) Color.WHITE else ctx.getProperTextColor())
+                fadeIn()
+            }
+        }
+    }
+
+    private fun stopAnimations() {
+        mAnimatedDrawable?.stop()
+        mLegacyAnimatable?.stop()
+    }
+
+    private fun startAnimationsIfVisible() {
+        if (mIsFragmentVisible) {
+            mAnimatedDrawable?.start()
+            mLegacyAnimatable?.start()
         }
     }
 
@@ -605,41 +735,57 @@ class PhotoFragment : ViewPagerFragment() {
                     val zoomByHeight = settings.viewportHeight.toFloat() / settings.imageHeight
                     val fitZoom = maxOf(zoomByWidth, zoomByHeight)
                     mInitialZoom = state.zoom
-                    var target = fitZoom
-                    if (abs(target - mInitialZoom) < MAX_ZOOM_EQUALITY_TOLERANCE) {
-                        target = mInitialZoom * DEFAULT_DOUBLE_TAP_ZOOM
+                    val target = if (abs(fitZoom - mInitialZoom) < MAX_ZOOM_EQUALITY_TOLERANCE) {
+                        mInitialZoom * DEFAULT_DOUBLE_TAP_ZOOM
+                    } else {
+                        fitZoom
                     }
                     settings.doubleTapZoom = target.coerceAtMost(settings.maxZoom)
                     mHasInitialZoom = true
                 }
-
                 mCurrentGestureViewZoom = state.zoom
             }
         })
     }
 
-    private fun showPortraitStripe() {
-        val files = File(mMedium.parentPath).listFiles()?.toMutableList() as? ArrayList<File>
-        if (files != null) {
-            val screenWidth = requireContext().realScreenSize.x
-            val itemWidth =
-                resources.getDimension(R.dimen.portrait_photos_stripe_height).toInt() + resources.getDimension(org.fossify.commons.R.dimen.one_dp)
-                    .toInt()
-            val sideWidth = screenWidth / 2 - itemWidth / 2
-            val fakeItemsCnt = ceil(sideWidth / itemWidth.toDouble()).toInt()
+    private suspend fun loadPortraitStripeAsync() {
+        val ctx = context ?: return
+        val parentPath = mMedium.parentPath
+        val screenWidth = ctx.realScreenSize.x
+        val itemWidth = resources.getDimension(R.dimen.portrait_photos_stripe_height).toInt() +
+            resources.getDimension(org.fossify.commons.R.dimen.one_dp).toInt()
+        val sideWidth = screenWidth / 2 - itemWidth / 2
+        val fakeItemsCnt = ceil(sideWidth / itemWidth.toDouble()).toInt()
 
-            val paths = fillPhotoPaths(files, fakeItemsCnt)
-            var curWidth = itemWidth
-            while (curWidth < screenWidth) {
-                curWidth += itemWidth
+        val result = withContext(GalleryDispatchers.ioMediaStore) {
+            val files = File(parentPath).listFiles()?.toList().orEmpty()
+            if (files.isEmpty()) {
+                null
+            } else {
+                val paths = fillPhotoPaths(files, fakeItemsCnt)
+                paths to getCoverImageIndex(paths)
             }
+        }
+        if (!isAdded || view == null || result == null) {
+            return
+        }
+        bindPortraitStripe(result.first, result.second, screenWidth, itemWidth, fakeItemsCnt)
+    }
 
-            val sideElementWidth = curWidth - screenWidth
-            val adapter = PortraitPhotosAdapter(requireContext(), paths, sideElementWidth) { position, x ->
-                if (mIsFullscreen) {
-                    return@PortraitPhotosAdapter
-                }
-
+    private fun bindPortraitStripe(
+        paths: ArrayList<String>,
+        coverIndex: Int,
+        screenWidth: Int,
+        itemWidth: Int,
+        fakeItemsCnt: Int
+    ) {
+        var curWidth = itemWidth
+        while (curWidth < screenWidth) {
+            curWidth += itemWidth
+        }
+        val sideElementWidth = curWidth - screenWidth
+        val adapter = PortraitPhotosAdapter(requireContext(), paths, sideElementWidth) { position, x ->
+            if (!mIsFullscreen) {
                 binding.photoPortraitStripe.smoothScrollBy((x + itemWidth / 2) - screenWidth / 2, 0)
                 if (paths[position] != mCurrentPortraitPhotoPath) {
                     mCurrentPortraitPhotoPath = paths[position]
@@ -647,39 +793,27 @@ class PhotoFragment : ViewPagerFragment() {
                     loadBitmap()
                 }
             }
-
-            binding.photoPortraitStripe.adapter = adapter
-
-            val coverIndex = getCoverImageIndex(paths)
-            if (coverIndex != -1) {
-                mCurrentPortraitPhotoPath = paths[coverIndex]
-                setupStripeUpListener(adapter, screenWidth, itemWidth)
-
-                binding.photoPortraitStripe.onGlobalLayout {
-                    binding.photoPortraitStripe.scrollBy((coverIndex - fakeItemsCnt) * itemWidth, 0)
-                    adapter.setCurrentPhoto(coverIndex)
-                    binding.photoPortraitStripeWrapper.beVisible()
-                    if (mIsFullscreen) {
-                        binding.photoPortraitStripeWrapper.alpha = 0f
-                    }
+        }
+        binding.photoPortraitStripe.adapter = adapter
+        if (coverIndex != -1) {
+            mCurrentPortraitPhotoPath = paths[coverIndex]
+            setupStripeUpListener(adapter, screenWidth, itemWidth)
+            binding.photoPortraitStripe.onGlobalLayout {
+                binding.photoPortraitStripe.scrollBy((coverIndex - fakeItemsCnt) * itemWidth, 0)
+                adapter.setCurrentPhoto(coverIndex)
+                binding.photoPortraitStripeWrapper.beVisible()
+                if (mIsFullscreen) {
+                    binding.photoPortraitStripeWrapper.alpha = 0f
                 }
             }
         }
     }
 
-    private fun fillPhotoPaths(files: ArrayList<File>, fakeItemsCnt: Int): ArrayList<String> {
-        val paths = ArrayList<String>()
-        for (i in 0 until fakeItemsCnt) {
-            paths.add("")
-        }
-
-        files.forEach {
-            paths.add(it.absolutePath)
-        }
-
-        for (i in 0 until fakeItemsCnt) {
-            paths.add("")
-        }
+    private fun fillPhotoPaths(files: List<File>, fakeItemsCnt: Int): ArrayList<String> {
+        val paths = ArrayList<String>(files.size + fakeItemsCnt * 2)
+        repeat(fakeItemsCnt) { paths.add("") }
+        files.forEach { paths.add(it.absolutePath) }
+        repeat(fakeItemsCnt) { paths.add("") }
         return paths
     }
 
@@ -690,7 +824,6 @@ class PhotoFragment : ViewPagerFragment() {
                 coverIndex = index
             }
         }
-
         if (coverIndex == -1) {
             paths.forEachIndexed { index, path ->
                 if (path.isNotEmpty()) {
@@ -701,29 +834,35 @@ class PhotoFragment : ViewPagerFragment() {
         return coverIndex
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun setupStripeUpListener(adapter: PortraitPhotosAdapter, screenWidth: Int, itemWidth: Int) {
-        binding.photoPortraitStripe.setOnTouchListener { v, event ->
+        binding.photoPortraitStripe.setOnTouchListener { _, event ->
             if (event.action == MotionEvent.ACTION_UP || event.action == MotionEvent.ACTION_CANCEL) {
                 var closestIndex = -1
-                var closestDistance = Integer.MAX_VALUE
+                var closestDistance = Int.MAX_VALUE
                 val center = screenWidth / 2
                 for ((key, value) in adapter.views) {
-                    val distance = Math.abs(value.x.toInt() + itemWidth / 2 - center)
+                    val distance = abs(value.x.toInt() + itemWidth / 2 - center)
                     if (distance < closestDistance) {
                         closestDistance = distance
                         closestIndex = key
                     }
                 }
-
-                Handler().postDelayed({
-                    adapter.performClickOn(closestIndex)
-                }, 100)
+                mLoadZoomableViewHandler.postDelayed({
+                    if (isAdded && view != null) {
+                        adapter.performClickOn(closestIndex)
+                    }
+                }, STRIPE_SNAP_DELAY_MS)
             }
             false
         }
     }
 
-    private fun getFilePathToShow() = if (mMedium.isPortrait()) mCurrentPortraitPhotoPath else getPathToLoad(mMedium)
+    private fun getFilePathToShow() = if (mMedium.isPortrait()) {
+        mCurrentPortraitPhotoPath.ifEmpty { getPathToLoad(mMedium) }
+    } else {
+        getPathToLoad(mMedium)
+    }
 
     private fun openPanorama() {
         TODO("Panorama is not yet implemented.")
@@ -732,85 +871,96 @@ class PhotoFragment : ViewPagerFragment() {
     private fun scheduleZoomableView() {
         mLoadZoomableViewHandler.removeCallbacksAndMessages(null)
         mLoadZoomableViewHandler.postDelayed({
-            if (mIsFragmentVisible && context?.config?.allowZoomingImages == true && (mMedium.isImage() || mMedium.isPortrait()) && !mIsSubsamplingVisible) {
+            val allowZoom = context?.config?.allowZoomingImages == true
+            val isZoomableType = mMedium.isImage() || mMedium.isPortrait()
+            val canAdd = mIsFragmentVisible && !mIsSubsamplingVisible && !hasAnimatedDrawable()
+            if (canAdd && allowZoom && isZoomableType) {
                 addZoomableView()
             }
         }, ZOOMABLE_VIEW_LOAD_DELAY)
     }
 
     private fun addZoomableView() {
+        val ctx = context ?: return
         val rotation = degreesForRotation(mImageOrientation)
         mIsSubsamplingVisible = true
-        val config = requireContext().config
+        val config = ctx.config
         val showHighestQuality = config.showHighestQuality
         val minTileDpi = if (showHighestQuality) -1 else getMinTileDpi()
-
-        val bitmapDecoder = object : DecoderFactory<ImageDecoder> {
-            override fun make() = MyGlideImageDecoder(rotation, mMedium.getKey())
-        }
-
-        val regionDecoder = object : DecoderFactory<ImageRegionDecoder> {
-            override fun make() = PicassoRegionDecoder(showHighestQuality, mScreenWidth, mScreenHeight, minTileDpi)
-        }
-
-        var newOrientation = (rotation + mCurrentRotationDegrees) % 360
-        if (newOrientation < 0) {
-            newOrientation += 360
-        }
+        val newOrientation = normalizeOrientation(rotation + mCurrentRotationDegrees)
 
         binding.subsamplingView.apply {
-            setMaxTileSize(if (showHighestQuality) Integer.MAX_VALUE else 4096)
+            setMaxTileSize(DeviceTierProfile.maxTileSizePx)
             setMinimumTileDpi(minTileDpi)
             background = ColorDrawable(Color.TRANSPARENT)
-            bitmapDecoderFactory = bitmapDecoder
-            regionDecoderFactory = regionDecoder
-            maxScale = 10f
+            bitmapDecoderFactory = object : DecoderFactory<ImageDecoder> {
+                override fun make() = MyGlideImageDecoder(rotation, mMedium.getKey())
+            }
+            regionDecoderFactory = object : DecoderFactory<ImageRegionDecoder> {
+                override fun make() = PicassoRegionDecoder(showHighestQuality, mScreenWidth, mScreenHeight, minTileDpi)
+            }
+            maxScale = MAX_SUBSAMPLING_SCALE
             beVisible()
             rotationEnabled = config.allowRotatingWithGestures
             isOneToOneZoomEnabled = config.allowOneToOneZoom
             orientation = newOrientation
             setImage(getFilePathToShow())
+            onImageEventListener = buildSubsamplingListener(rotation, config.blackBackground)
+        }
+    }
 
-            onImageEventListener = object : SubsamplingScaleImageView.OnImageEventListener {
-                override fun onReady() {
+    private fun buildSubsamplingListener(rotation: Int, blackBackground: Boolean) =
+        object : SubsamplingScaleImageView.OnImageEventListener {
+            override fun onReady() {
+                val ctx = context ?: return
+                binding.subsamplingView.apply {
                     background = ColorDrawable(
-                        if (config.blackBackground) {
-                            Color.BLACK
-                        } else {
-                            context.getProperBackgroundColor()
-                        }
+                        if (blackBackground) Color.BLACK else ctx.getProperBackgroundColor()
                     )
-
-                    val useWidth = if (mImageOrientation == ORIENTATION_ROTATE_90 || mImageOrientation == ORIENTATION_ROTATE_270) sHeight else sWidth
-                    val useHeight = if (mImageOrientation == ORIENTATION_ROTATE_90 || mImageOrientation == ORIENTATION_ROTATE_270) sWidth else sHeight
+                    val rotated = mImageOrientation == ORIENTATION_ROTATE_90 ||
+                        mImageOrientation == ORIENTATION_ROTATE_270
+                    val useWidth = if (rotated) sHeight else sWidth
+                    val useHeight = if (rotated) sWidth else sHeight
                     doubleTapZoomScale = getDoubleTapZoomScale(useWidth, useHeight)
                 }
+                clearGesturesPreview()
+            }
 
-                override fun onImageLoadError(e: Exception) {
-                    binding.gesturesView.controller.settings.isZoomEnabled = true
-                    background = ColorDrawable(Color.TRANSPARENT)
-                    mIsSubsamplingVisible = false
-                    beGone()
-                }
+            override fun onImageLoadError(e: Exception) {
+                binding.gesturesView.controller.settings.isZoomEnabled = true
+                binding.subsamplingView.background = ColorDrawable(Color.TRANSPARENT)
+                mIsSubsamplingVisible = false
+                binding.subsamplingView.beGone()
+            }
 
-                override fun onImageRotation(degrees: Int) {
-                    val fullRotation = (rotation + degrees) % 360
-                    val useWidth = if (fullRotation == 90 || fullRotation == 270) sHeight else sWidth
-                    val useHeight = if (fullRotation == 90 || fullRotation == 270) sWidth else sHeight
-                    doubleTapZoomScale = getDoubleTapZoomScale(useWidth, useHeight)
-                    mCurrentRotationDegrees = (mCurrentRotationDegrees + degrees) % 360
-                    loadBitmap(false)
+            override fun onImageRotation(degrees: Int) {
+                val fullRotation = normalizeOrientation(rotation + degrees)
+                val isQuarterTurn = fullRotation == QUARTER_TURN_DEGREES || fullRotation == THREE_QUARTER_TURN_DEGREES
+                val useWidth = if (isQuarterTurn) binding.subsamplingView.sHeight else binding.subsamplingView.sWidth
+                val useHeight = if (isQuarterTurn) binding.subsamplingView.sWidth else binding.subsamplingView.sHeight
+                binding.subsamplingView.doubleTapZoomScale = getDoubleTapZoomScale(useWidth, useHeight)
+                mCurrentRotationDegrees = (mCurrentRotationDegrees + degrees) % FULL_TURN_DEGREES
+                loadBitmap(false)
+                (activity as? ViewPagerActivity)?.refreshMenuItems()
+                (activity as? PhotoVideoActivity)?.refreshMenuItems()
+            }
 
-                    // ugly, but it works
-                    (activity as? ViewPagerActivity)?.refreshMenuItems()
-                    (activity as? PhotoVideoActivity)?.refreshMenuItems()
-                }
-
-                override fun onUpEvent() {
-                    mShouldResetImage = false
-                }
+            override fun onUpEvent() {
+                mShouldResetImage = false
             }
         }
+
+    private fun clearGesturesPreview() {
+        val ctx = context
+        if (ctx != null && activity?.isDestroyed == false) {
+            Glide.with(ctx).clear(binding.gesturesView)
+        }
+        binding.gesturesView.setImageDrawable(null)
+    }
+
+    private fun normalizeOrientation(raw: Int): Int {
+        val mod = raw % FULL_TURN_DEGREES
+        return if (mod < 0) mod + FULL_TURN_DEGREES else mod
     }
 
     private fun getMinTileDpi(): Int {
@@ -819,93 +969,70 @@ class PhotoFragment : ViewPagerFragment() {
         val device = "${Build.BRAND} ${Build.MODEL}".lowercase(Locale.getDefault())
         return when {
             WEIRD_DEVICES.contains(device) -> WEIRD_TILE_DPI
-            averageDpi > 400 -> HIGH_TILE_DPI
-            averageDpi > 300 -> NORMAL_TILE_DPI
+            averageDpi > HIGH_DPI_THRESHOLD -> HIGH_TILE_DPI
+            averageDpi > NORMAL_DPI_THRESHOLD -> NORMAL_TILE_DPI
             else -> LOW_TILE_DPI
         }
     }
 
-    private fun checkIfPanorama() {
-        mIsPanorama = try {
-            if (mMedium.path.startsWith("content:/")) {
-                requireContext().contentResolver.openInputStream(Uri.parse(mMedium.path))
-            } else {
-                File(mMedium.path).inputStream()
-            }.use {
-                val imageParser = JpegImageParser().getXmpXml(ByteSourceInputStream(it, mMedium.name), HashMap<String, Any>())
-                imageParser.contains("GPano:UsePanoramaViewer=\"True\"", true) ||
-                    imageParser.contains("<GPano:UsePanoramaViewer>True</GPano:UsePanoramaViewer>", true) ||
-                    imageParser.contains("GPano:FullPanoWidthPixels=") ||
-                    imageParser.contains("GPano:ProjectionType>Equirectangular")
-            }
-        } catch (e: Exception) {
-            false
-        } catch (e: OutOfMemoryError) {
-            false
+    private fun getImageOrientation(): Int {
+        val appContext = context?.applicationContext ?: return -1
+        val path = getFilePathToShow()
+        if (path.isEmpty()) {
+            return -1
         }
-
-        activity?.runOnUiThread {
-            binding.panoramaOutline.beVisibleIf(mIsPanorama)
-            if (mIsFullscreen) {
-                binding.panoramaOutline.alpha = 0f
+        return try {
+            val isContent = path.startsWith("content:/")
+            val isOtg = appContext.isPathOnOTG(path)
+            if (isContent || isOtg) {
+                readOrientationViaLibrary(appContext, path, isContent)
+            } else {
+                val exif = androidx.exifinterface.media.ExifInterface(path)
+                exif.getAttributeInt(TAG_ORIENTATION, -1)
+            }
+        } catch (_: Throwable) {
+            try {
+                readOrientationViaLibrary(appContext, path, path.startsWith("content:/"))
+            } catch (_: Throwable) {
+                -1
             }
         }
     }
 
-    private fun getImageOrientation(): Int {
-        val defaultOrientation = -1
-        var orient = defaultOrientation
-
-        try {
-            val path = getFilePathToShow()
-            orient = if (path.startsWith("content:/")) {
-                val inputStream = requireContext().contentResolver.openInputStream(Uri.parse(path))
-                val exif = ExifInterface()
-                exif.readExif(inputStream, ExifInterface.Options.OPTION_ALL)
-                val tag = exif.getTag(ExifInterface.TAG_ORIENTATION)
-                tag?.getValueAsInt(defaultOrientation) ?: defaultOrientation
-            } else {
-                val exif = androidx.exifinterface.media.ExifInterface(path)
-                exif.getAttributeInt(TAG_ORIENTATION, defaultOrientation)
-            }
-
-            if (orient == defaultOrientation || requireContext().isPathOnOTG(getFilePathToShow())) {
-                val uri = if (path.startsWith("content:/")) Uri.parse(path) else Uri.fromFile(File(path))
-                val inputStream = requireContext().contentResolver.openInputStream(uri)
-                val exif2 = ExifInterface()
-                exif2.readExif(inputStream, ExifInterface.Options.OPTION_ALL)
-                orient = exif2.getTag(ExifInterface.TAG_ORIENTATION)?.getValueAsInt(defaultOrientation) ?: defaultOrientation
-            }
-        } catch (ignored: Exception) {
-        } catch (ignored: OutOfMemoryError) {
-        }
-        return orient
+    private fun readOrientationViaLibrary(appContext: Context, path: String, isContent: Boolean): Int {
+        val uri = if (isContent) Uri.parse(path) else Uri.fromFile(File(path))
+        return appContext.contentResolver.openInputStream(uri)?.use { stream ->
+            val exif = ExifInterface()
+            exif.readExif(stream, ExifInterface.Options.OPTION_ALL)
+            exif.getTag(ExifInterface.TAG_ORIENTATION)?.getValueAsInt(-1) ?: -1
+        } ?: -1
     }
 
     private fun getDoubleTapZoomScale(width: Int, height: Int): Float {
+        val ctx = context ?: return DEFAULT_DOUBLE_TAP_ZOOM
+        val hasImageSize = width > 0 && height > 0
+        val hasScreenSize = mScreenWidth > 0 && mScreenHeight > 0
+        if (!hasImageSize || !hasScreenSize) {
+            return DEFAULT_DOUBLE_TAP_ZOOM
+        }
         val bitmapAspectRatio = height / width.toFloat()
         val screenAspectRatio = mScreenHeight / mScreenWidth.toFloat()
-
-        return if (context == null || Math.abs(bitmapAspectRatio - screenAspectRatio) < SAME_ASPECT_RATIO_THRESHOLD) {
-            DEFAULT_DOUBLE_TAP_ZOOM
-        } else if (requireContext().portrait && bitmapAspectRatio <= screenAspectRatio) {
-            mScreenHeight / height.toFloat()
-        } else if (requireContext().portrait && bitmapAspectRatio > screenAspectRatio) {
-            mScreenWidth / width.toFloat()
-        } else if (!requireContext().portrait && bitmapAspectRatio >= screenAspectRatio) {
-            mScreenWidth / width.toFloat()
-        } else if (!requireContext().portrait && bitmapAspectRatio < screenAspectRatio) {
-            mScreenHeight / height.toFloat()
-        } else {
-            DEFAULT_DOUBLE_TAP_ZOOM
+        if (abs(bitmapAspectRatio - screenAspectRatio) < SAME_ASPECT_RATIO_THRESHOLD) {
+            return DEFAULT_DOUBLE_TAP_ZOOM
         }
+        val fitByHeight = if (ctx.portrait) {
+            bitmapAspectRatio <= screenAspectRatio
+        } else {
+            bitmapAspectRatio < screenAspectRatio
+        }
+        return if (fitByHeight) mScreenHeight / height.toFloat() else mScreenWidth / width.toFloat()
     }
 
     fun rotateImageViewBy(degrees: Int) {
         if (mIsSubsamplingVisible) {
             binding.subsamplingView.rotateBy(degrees)
         } else {
-            mCurrentRotationDegrees = (mCurrentRotationDegrees + degrees) % 360
+            mCurrentRotationDegrees = (mCurrentRotationDegrees + degrees) % FULL_TURN_DEGREES
             mLoadZoomableViewHandler.removeCallbacksAndMessages(null)
             mIsSubsamplingVisible = false
             loadBitmap()
@@ -913,26 +1040,30 @@ class PhotoFragment : ViewPagerFragment() {
     }
 
     private fun initExtendedDetails() {
-        if (requireContext().config.showExtendedDetails) {
-            ensureBackgroundThread {
-                val details = getMediumExtendedDetails(mMedium)
-                activity?.runOnUiThread {
-                    binding.photoDetails.apply {
-                        text = details
-                        beVisibleIf(text.isNotEmpty())
-                        val hideExtendedDetails = context?.config?.hideExtendedDetails == true
-                        alpha = if (!hideExtendedDetails || !mIsFullscreen) 1f else 0f
-                        (activity as? BaseViewerActivity)?.applyProperHorizontalInsets(this)
-                    }
-                }
-            }
-        } else {
+        val ctx = context ?: return
+        if (!ctx.config.showExtendedDetails) {
             binding.photoDetails.beGone()
+            return
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
+            val details = withContext(GalleryDispatchers.ioMediaStore) {
+                getMediumExtendedDetails(mMedium)
+            }
+            if (!isAdded || view == null) {
+                return@launch
+            }
+            binding.photoDetails.apply {
+                text = details
+                beVisibleIf(text.isNotEmpty())
+                val hideExtendedDetails = context?.config?.hideExtendedDetails == true
+                alpha = if (!hideExtendedDetails || !mIsFullscreen) 1f else 0f
+                (activity as? BaseViewerActivity)?.applyProperHorizontalInsets(this)
+            }
         }
     }
 
     private fun hideZoomableView() {
-        if (context?.config?.allowZoomingImages == true) {
+        if (context?.config?.allowZoomingImages == true || mIsSubsamplingVisible) {
             mIsSubsamplingVisible = false
             binding.subsamplingView.recycle()
             binding.subsamplingView.beGone()
@@ -945,32 +1076,24 @@ class PhotoFragment : ViewPagerFragment() {
     }
 
     private fun updateInstantSwitchWidths() {
-        binding.instantPrevItem.layoutParams.width = mScreenWidth / 7
-        binding.instantNextItem.layoutParams.width = mScreenWidth / 7
+        binding.instantPrevItem.layoutParams.width = mScreenWidth / INSTANT_SWITCH_DIVISOR
+        binding.instantNextItem.layoutParams.width = mScreenWidth / INSTANT_SWITCH_DIVISOR
     }
 
     override fun fullscreenToggled(isFullscreen: Boolean) {
-        this.mIsFullscreen = isFullscreen
+        mIsFullscreen = isFullscreen
         binding.apply {
-            photoDetails.apply {
-                if (mStoredShowExtendedDetails && isVisible() && context != null && resources != null) {
-                    if (mStoredHideExtendedDetails) {
-                        animate().alpha(if (isFullscreen) 0f else 1f).start()
-                    }
-                }
+            val shouldToggleDetails = mStoredShowExtendedDetails &&
+                mStoredHideExtendedDetails &&
+                photoDetails.isVisible()
+            if (shouldToggleDetails && context != null) {
+                photoDetails.animate().alpha(if (isFullscreen) 0f else 1f).start()
             }
-
             if (isFullscreen) {
                 bottomActionsDummy.fadeOut(DEFAULT_ANIMATION_DURATION)
             } else {
                 bottomActionsDummy.beVisible()
             }
-
-            if (mIsPanorama) {
-                panoramaOutline.animate().alpha(if (isFullscreen) 0f else 1f).start()
-                panoramaOutline.isClickable = !isFullscreen
-            }
-
             if (mWasInit && mMedium.isPortrait()) {
                 photoPortraitStripeWrapper.animate().alpha(if (isFullscreen) 0f else 1f).start()
             }
@@ -979,28 +1102,25 @@ class PhotoFragment : ViewPagerFragment() {
 
     private fun applyProperColorMode(resource: Drawable?) {
         if (mIsFragmentVisible && activity != null) {
-            ColorModeHelper.setColorModeForImage(
+            mLastDetectedColorMode = ColorModeHelper.setColorModeForDrawable(
                 activity = requireActivity(),
-                bitmap = (resource as? BitmapDrawable)?.bitmap ?: resource?.toBitmapOrNull(),
+                drawable = resource,
                 ultraHdr = context?.config?.ultraHdrRendering ?: true
             )
         }
     }
 
     private fun resetColorModeIfVisible() {
+        mLastDetectedColorMode = ActivityInfo.COLOR_MODE_DEFAULT
         if (mIsFragmentVisible) {
             ColorModeHelper.resetColorMode(activity)
         }
     }
 
-    private fun reapplyColorModeIfNeeded() {
-        if (mWasInit && mIsFragmentVisible) {
-            val drawable = binding.gesturesView.drawable
-            if (drawable != null && binding.gesturesView.isVisible()) {
-                applyProperColorMode(drawable)
-            } else {
-                resetColorModeIfVisible()
-            }
+    private fun restoreColorMode() {
+        val act = activity ?: return
+        if (mIsFragmentVisible) {
+            ColorModeHelper.setColorMode(act, mLastDetectedColorMode)
         }
     }
 }

@@ -82,8 +82,19 @@ fun String.shouldFolderBeVisible(
     }
 }
 
+private const val SDCARD_PREFIX = "/sdcard/"
+private const val EMULATED_ZERO_PREFIX = "/storage/emulated/0/"
+
 // recognize /sdcard/DCIM as the same folder as /storage/emulated/0/DCIM
 fun String.getDistinctPath(): String {
+    val normalized = when {
+        equals("/sdcard", ignoreCase = true) -> "/storage/emulated/0"
+        startsWith(SDCARD_PREFIX, ignoreCase = true) -> EMULATED_ZERO_PREFIX + substring(SDCARD_PREFIX.length)
+        else -> null
+    }
+    if (normalized != null) {
+        return normalized.lowercase(Locale.getDefault())
+    }
     return try {
         File(this).canonicalPath.lowercase(Locale.getDefault())
     } catch (e: IOException) {

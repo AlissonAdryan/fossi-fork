@@ -26,38 +26,112 @@ class GetMediaAsynctask(
         val getProperDateTaken = folderSorting and SORT_BY_DATE_TAKEN != 0 ||
             folderGrouping and GROUP_BY_DATE_TAKEN_DAILY != 0 ||
             folderGrouping and GROUP_BY_DATE_TAKEN_MONTHLY != 0
-
         val getProperLastModified = folderSorting and SORT_BY_DATE_MODIFIED != 0 ||
             folderGrouping and GROUP_BY_LAST_MODIFIED_DAILY != 0 ||
             folderGrouping and GROUP_BY_LAST_MODIFIED_MONTHLY != 0
 
         val getProperFileSize = folderSorting and SORT_BY_SIZE != 0
-        val favoritePaths = context.getFavoritePaths()
+        val favoritePaths = HashSet(context.getFavoritePaths())
         val getVideoDurations = context.config.showThumbnailVideoDuration
-        val lastModifieds = if (getProperLastModified) mediaFetcher.getLastModifieds() else HashMap()
-        val dateTakens = if (getProperDateTaken) mediaFetcher.getDateTakens() else HashMap()
+        val (lastModifieds, dateTakens) = resolveTimestampMaps(getProperLastModified, getProperDateTaken)
 
         val media = if (showAll) {
-            val foldersToScan = mediaFetcher.getFoldersToScan().filter { it != RECYCLE_BIN && it != FAVORITES && !context.config.isFolderProtected(it) }
-            val media = ArrayList<Medium>()
-            foldersToScan.forEach {
-                val newMedia = mediaFetcher.getFilesFrom(
-                    it, isPickImage, isPickVideo, getProperDateTaken, getProperLastModified, getProperFileSize,
-                    favoritePaths, getVideoDurations, lastModifieds, dateTakens.clone() as HashMap<String, Long>, null
-                )
-                media.addAll(newMedia)
-            }
-
-            mediaFetcher.sortMedia(media, context.config.getFolderSorting(SHOW_ALL))
-            media
+            fetchAllMedia(
+                isPickImage = isPickImage,
+                isPickVideo = isPickVideo,
+                getProperDateTaken = getProperDateTaken,
+                getProperLastModified = getProperLastModified,
+                getProperFileSize = getProperFileSize,
+                favoritePaths = favoritePaths,
+                getVideoDurations = getVideoDurations,
+                lastModifieds = lastModifieds,
+                dateTakens = dateTakens
+            )
         } else {
             mediaFetcher.getFilesFrom(
-                mPath, isPickImage, isPickVideo, getProperDateTaken, getProperLastModified, getProperFileSize, favoritePaths,
-                getVideoDurations, lastModifieds, dateTakens, null
+                curPath = mPath,
+                isPickImage = isPickImage,
+                isPickVideo = isPickVideo,
+                getProperDateTaken = getProperDateTaken,
+                getProperLastModified = getProperLastModified,
+                getProperFileSize = getProperFileSize,
+                favoritePaths = favoritePaths,
+                getVideoDurations = getVideoDurations,
+                lastModifieds = lastModifieds,
+                dateTakens = dateTakens,
+                android11Files = null
             )
         }
 
         return mediaFetcher.groupMedia(media, pathToUse)
+    }
+
+    private fun resolveTimestampMaps(
+        needLastModified: Boolean,
+        needDateTaken: Boolean
+    ): Pair<Map<String, Long>, Map<String, Long>> {
+        val isSingleRealFolder = !showAll && mPath.isNotEmpty() && mPath != FAVORITES && mPath != RECYCLE_BIN
+        val lastModifieds = when {
+            !needLastModified -> emptyMap()
+            isSingleRealFolder -> mediaFetcher.getFolderLastModifieds(mPath)
+            else -> mediaFetcher.getLastModifieds()
+        }
+        val dateTakens = when {
+            !needDateTaken -> emptyMap()
+            isSingleRealFolder -> mediaFetcher.getFolderDateTakens(mPath)
+            else -> mediaFetcher.getDateTakens()
+        }
+        return lastModifieds to dateTakens
+    }
+
+    private fun fetchAllMedia(
+        isPickImage: Boolean,
+        isPickVideo: Boolean,
+        getProperDateTaken: Boolean,
+        getProperLastModified: Boolean,
+        getProperFileSize: Boolean,
+        favoritePaths: HashSet<String>,
+        getVideoDurations: Boolean,
+        lastModifieds: Map<String, Long>,
+        dateTakens: Map<String, Long>
+    ): ArrayList<Medium> {
+        val android11Files = mediaFetcher.getAndroid11FolderMedia(
+            isPickImage = isPickImage,
+            isPickVideo = isPickVideo,
+            favoritePaths = favoritePaths,
+            getFavoritePathsOnly = false,
+            getProperDateTaken = getProperDateTaken,
+            dateTakens = dateTakens
+        )
+        val foldersToScan = mediaFetcher.getFoldersToScan().filter {
+            it != RECYCLE_BIN && it != FAVORITES && !context.config.isFolderProtected(it)
+        }
+        val merged = ArrayList<Medium>()
+        for (folder in foldersToScan) {
+            if (isCancelled || mediaFetcher.shouldStop) {
+                break
+            }
+            val newMedia = mediaFetcher.getFilesFrom(
+                curPath = folder,
+                isPickImage = isPickImage,
+                isPickVideo = isPickVideo,
+                getProperDateTaken = getProperDateTaken,
+                getProperLastModified = getProperLastModified,
+                getProperFileSize = getProperFileSize,
+                favoritePaths = favoritePaths,
+                getVideoDurations = getVideoDurations,
+                lastModifieds = lastModifieds,
+                dateTakens = dateTakens,
+                android11Files = android11Files,
+                shouldSort = false
+            )
+            merged.addAll(newMedia)
+        }
+
+        if (!isCancelled && !mediaFetcher.shouldStop) {
+            mediaFetcher.sortMedia(merged, context.config.getFolderSorting(SHOW_ALL))
+        }
+        return merged
     }
 
     override fun onPostExecute(media: ArrayList<ThumbnailItem>) {

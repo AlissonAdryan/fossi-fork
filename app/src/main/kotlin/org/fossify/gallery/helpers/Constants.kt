@@ -145,8 +145,13 @@ const val HIDE_SYSTEM_UI_DELAY = 500L
 const val MAX_PRINT_SIDE_SIZE = 4096
 const val FAST_FORWARD_VIDEO_MS = 10000
 
-const val EXOPLAYER_MIN_BUFFER_MS = 2000
-const val EXOPLAYER_MAX_BUFFER_MS = 8000
+const val EXOPLAYER_MIN_BUFFER_MS = 1500
+const val EXOPLAYER_MAX_BUFFER_MS = 3000
+const val EXOPLAYER_PLAYBACK_BUFFER_MS = 250
+const val EXOPLAYER_REBUFFER_MS = 500
+const val EXOPLAYER_TARGET_BUFFER_BYTES = 8 * 1024 * 1024
+const val VIDEO_SEEK_THROTTLE_MS = 60L
+const val JXL_HEADER_MAX_BYTES = 65536
 
 const val DIRECTORY = "directory"
 const val MEDIUM = "medium"
@@ -262,6 +267,27 @@ const val FOLDER_STYLE_ROUNDED_CORNERS = 2
 
 // animations
 const val THUMBNAIL_FADE_DURATION_MS = 150
+
+// database batching & reactive sync/search
+const val LAST_MEDIA_STORE_VERSION = "last_media_store_version"
+const val LAST_MEDIA_STORE_GENERATION = "last_media_store_generation"
+const val LAST_MEDIA_SYNC_SEC = "last_media_sync_sec"
+const val SEARCH_DEBOUNCE_MS = 150L
+const val FOLDER_SEARCH_DEBOUNCE_MS = 100L
+const val MEDIA_OBSERVER_DEBOUNCE_MS = 500L
+const val SEARCH_RESULT_LIMIT = 500
+const val DB_UPSERT_BATCH_SIZE = 500
+const val DB_DELETE_BATCH_SIZE = 500
+
+// paging 3 & viewpager windowing
+const val SEARCH_QUERY = "search_query"
+const val RANDOM_SEED = "random_seed"
+const val PAGING_PAGE_SIZE = 60
+const val PAGING_PREFETCH_DISTANCE = 30
+const val PAGING_MAX_SIZE = 240
+const val VIEWPAGER_WINDOW_SIZE = 1000
+const val VIEWPAGER_WINDOW_HALF = 500
+const val VIEWPAGER_RECENTER_MARGIN = 50
 
 fun getPermissionToRequest() = if (isTiramisuPlus()) PERMISSION_READ_MEDIA_IMAGES else PERMISSION_WRITE_STORAGE
 

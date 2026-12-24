@@ -1,9 +1,5 @@
 package org.fossify.gallery.activities
 
-import android.database.ContentObserver
-import android.net.Uri
-import android.provider.MediaStore.Images
-import android.provider.MediaStore.Video
 import android.view.WindowManager
 import androidx.appcompat.app.AlertDialog
 import org.fossify.commons.activities.BaseSimpleActivity
@@ -13,27 +9,22 @@ import org.fossify.commons.helpers.ensureBackgroundThread
 import org.fossify.commons.helpers.isPiePlus
 import org.fossify.gallery.R
 import org.fossify.gallery.dialogs.StoragePermissionRequiredDialog
-import org.fossify.gallery.extensions.addPathToDB
 import org.fossify.gallery.extensions.config
-import org.fossify.gallery.extensions.updateDirectoryPath
+import org.fossify.gallery.helpers.MediaChangeObserver
 import org.fossify.gallery.helpers.getPermissionsToRequest
 
+@Suppress("TooManyFunctions")
 open class SimpleActivity : BaseSimpleActivity() {
 
     private var dialog: AlertDialog? = null
 
-    private val observer = object : ContentObserver(null) {
-        override fun onChange(selfChange: Boolean, uri: Uri?) {
-            super.onChange(selfChange, uri)
-            if (uri != null) {
-                val path = getRealPathFromURI(uri)
-                if (path != null) {
-                    updateDirectoryPath(path.getParentPath())
-                    addPathToDB(path)
-                }
-            }
+    private val mediaChangeObserver by lazy {
+        MediaChangeObserver(applicationContext) {
+            onMediaStoreChanged()
         }
     }
+
+    protected open fun onMediaStoreChanged() = Unit
 
     override fun getAppIconIDs() = arrayListOf(
         R.mipmap.ic_launcher_red,
@@ -76,18 +67,11 @@ open class SimpleActivity : BaseSimpleActivity() {
     }
 
     protected fun registerFileUpdateListener() {
-        try {
-            contentResolver.registerContentObserver(Images.Media.EXTERNAL_CONTENT_URI, true, observer)
-            contentResolver.registerContentObserver(Video.Media.EXTERNAL_CONTENT_URI, true, observer)
-        } catch (ignored: Exception) {
-        }
+        mediaChangeObserver.register()
     }
 
     protected fun unregisterFileUpdateListener() {
-        try {
-            contentResolver.unregisterContentObserver(observer)
-        } catch (ignored: Exception) {
-        }
+        mediaChangeObserver.unregister()
     }
 
     protected fun showAddIncludedFolderDialog(callback: () -> Unit) {

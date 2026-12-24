@@ -9,7 +9,11 @@ import android.provider.MediaStore
 import android.text.Html
 import android.view.View
 import androidx.core.graphics.drawable.toDrawable
+import androidx.lifecycle.lifecycleScope
 import com.google.android.material.appbar.AppBarLayout
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.fossify.commons.dialogs.PropertiesDialog
 import org.fossify.commons.extensions.beGone
 import org.fossify.commons.extensions.beVisible
@@ -62,6 +66,7 @@ import org.fossify.gallery.helpers.BOTTOM_ACTION_PROPERTIES
 import org.fossify.gallery.helpers.BOTTOM_ACTION_SET_AS
 import org.fossify.gallery.helpers.BOTTOM_ACTION_SHARE
 import org.fossify.gallery.helpers.BOTTOM_ACTION_SHOW_ON_MAP
+import org.fossify.gallery.helpers.GalleryDispatchers
 import org.fossify.gallery.helpers.IS_IN_RECYCLE_BIN
 import org.fossify.gallery.helpers.IS_VIEW_INTENT
 import org.fossify.gallery.helpers.MEDIUM
@@ -166,6 +171,13 @@ open class PhotoVideoActivity : BaseViewerActivity(), ViewPagerFragment.Fragment
         }
     }
 
+    private sealed class IntentResolution {
+        data object FinishEarly : IntentResolution()
+        data object LaunchGesturePlayer : IntentResolution()
+        data class RedirectToViewPager(val realPath: String, val rescanTarget: String?) : IntentResolution()
+        data class ShowMedium(val medium: Medium) : IntentResolution()
+    }
+
     private fun checkIntent(savedInstanceState: Bundle? = null) {
         if (intent.data == null && intent.action == Intent.ACTION_VIEW) {
             hideKeyboard()
@@ -174,76 +186,65 @@ open class PhotoVideoActivity : BaseViewerActivity(), ViewPagerFragment.Fragment
             return
         }
 
-        mUri = intent.data ?: return
-        val uri = mUri.toString()
-        if (uri.startsWith("content:/") && uri.contains("/storage/") && !intent.getBooleanExtra(IS_IN_RECYCLE_BIN, false)) {
-            val guessedPath = uri.substring(uri.indexOf("/storage/"))
-            if (getDoesFilePathExist(guessedPath)) {
-                val extras = intent.extras ?: Bundle()
-                extras.apply {
-                    putString(REAL_FILE_PATH, guessedPath)
-                    intent.putExtras(this)
-                }
-            }
-        }
-
-        var filename = getFilenameFromUri(mUri!!)
+        val uri = intent.data ?: return
+        mUri = uri
         mIsFromGallery = intent.getBooleanExtra(IS_FROM_GALLERY, false)
+        val isFreshLaunch = savedInstanceState == null
+
+        lifecycleScope.launch(GalleryDispatchers.ioMediaStore) {
+            val resolution = resolveIntentOnIo(uri)
+            withContext(Dispatchers.Main) {
+                if (isDestroyed || isFinishing) {
+                    return@withContext
+                }
+                applyIntentResolution(resolution, isFreshLaunch)
+            }
+        }
+    }
+
+    private fun resolveIntentOnIo(uri: Uri): IntentResolution {
+        val uriString = uri.toString()
+        maybeGuessStoragePathExtra(uriString)
+
+        var filename = getFilenameFromUri(uri)
         if (mIsFromGallery && filename.isVideoFast() && config.gestureVideoPlayer) {
-            launchGesturePlayer()
+            return IntentResolution.LaunchGesturePlayer
+        }
+
+        val resolvedRealPath = resolveRedirectFromExtras(filename)
+        if (resolvedRealPath is IntentResolution.RedirectToViewPager) {
+            return resolvedRealPath
+        } else if (resolvedRealPath is IntentResolution.ShowMedium) {
+            filename = resolvedRealPath.medium.name
+        }
+
+        resolveRedirectFromScheme(uri, filename)?.let { return it }
+
+        val file = File(uriString)
+        val type = resolveMediaType(filename, file)
+        val parentPath = uri.path.orEmpty().getParentPath()
+        val medium = Medium(null, filename, uriString, parentPath, 0, 0, file.length(), type, 0, false, 0L, 0)
+        return IntentResolution.ShowMedium(medium)
+    }
+
+    private fun maybeGuessStoragePathExtra(uriString: String) {
+        val isCandidate = uriString.startsWith("content:/") &&
+            uriString.contains("/storage/") &&
+            !intent.getBooleanExtra(IS_IN_RECYCLE_BIN, false)
+        if (!isCandidate) {
             return
         }
-
-        if (intent.extras?.containsKey(REAL_FILE_PATH) == true) {
-            val realPath = intent.extras!!.getString(REAL_FILE_PATH)
-            if (realPath != null && getDoesFilePathExist(realPath)) {
-                val isFileFolderHidden = (File(realPath).isHidden || File(realPath.getParentPath(), NOMEDIA).exists() || realPath.contains("/."))
-                val preventShowingHiddenFile = (isRPlus() && !isExternalStorageManager()) && isFileFolderHidden
-                if (!preventShowingHiddenFile) {
-                    if (realPath.getFilenameFromPath().contains('.') || filename.contains('.')) {
-                        if (isFileTypeVisible(realPath)) {
-                            binding.bottomActions.root.beGone()
-                            sendViewPagerIntent(realPath)
-                            finish()
-                            return
-                        }
-                    } else {
-                        filename = realPath.getFilenameFromPath()
-                    }
-                }
-            }
+        val guessedPath = uriString.substring(uriString.indexOf("/storage/"))
+        if (getDoesFilePathExist(guessedPath)) {
+            val extras = intent.extras ?: Bundle()
+            extras.putString(REAL_FILE_PATH, guessedPath)
+            intent.putExtras(extras)
         }
+    }
 
-        if (mUri!!.scheme == "file") {
-            if (filename.contains('.')) {
-                binding.bottomActions.root.beGone()
-                rescanPaths(arrayListOf(mUri!!.path!!))
-                sendViewPagerIntent(mUri!!.path!!)
-                finish()
-            }
-            return
-        } else {
-            val realPath = applicationContext.getRealPathFromURI(mUri!!) ?: ""
-            val isFileFolderHidden = (File(realPath).isHidden || File(realPath.getParentPath(), NOMEDIA).exists() || realPath.contains("/."))
-            val preventShowingHiddenFile = (isRPlus() && !isExternalStorageManager()) && isFileFolderHidden
-            if (!preventShowingHiddenFile) {
-                if (realPath != mUri.toString() && realPath.isNotEmpty() && mUri!!.authority != "mms" && filename.contains('.') && getDoesFilePathExist(realPath)) {
-                    if (isFileTypeVisible(realPath)) {
-                        binding.bottomActions.root.beGone()
-                        rescanPaths(arrayListOf(mUri!!.path!!))
-                        sendViewPagerIntent(realPath)
-                        finish()
-                        return
-                    }
-                }
-            }
-        }
-
-        showSystemUI()
-        val bundle = Bundle()
-        val file = File(mUri.toString())
-        val intentType = intent.type ?: ""
-        val type = when {
+    private fun resolveMediaType(filename: String, file: File): Int {
+        val intentType = intent.type.orEmpty()
+        return when {
             filename.isVideoFast() || intentType.startsWith("video/") -> TYPE_VIDEOS
             filename.isGif() || intentType.equals("image/gif", true) -> TYPE_GIFS
             filename.isRawFast() -> TYPE_RAWS
@@ -251,23 +252,83 @@ open class PhotoVideoActivity : BaseViewerActivity(), ViewPagerFragment.Fragment
             file.isPortrait() -> TYPE_PORTRAITS
             else -> TYPE_IMAGES
         }
+    }
 
-        mIsVideo = type == TYPE_VIDEOS
-        mMedium = Medium(null, filename, mUri.toString(), mUri!!.path!!.getParentPath(), 0, 0, file.length(), type, 0, false, 0L, 0)
-        binding.fragmentViewerToolbar.title = Html.fromHtml("<font color='${Color.WHITE.toHex()}'>${mMedium!!.name}</font>")
-        bundle.putSerializable(MEDIUM, mMedium)
+    private fun resolveRedirectFromExtras(filename: String): IntentResolution? {
+        if (intent.extras?.containsKey(REAL_FILE_PATH) != true) {
+            return null
+        }
+        val realPath = intent.extras?.getString(REAL_FILE_PATH) ?: return null
+        if (!getDoesFilePathExist(realPath) || shouldHidePath(realPath)) {
+            return null
+        }
+        val hasExtension = realPath.getFilenameFromPath().contains('.') || filename.contains('.')
+        if (hasExtension && isFileTypeVisible(realPath)) {
+            return IntentResolution.RedirectToViewPager(realPath, null)
+        }
+        val updatedName = realPath.getFilenameFromPath()
+        return IntentResolution.ShowMedium(Medium(null, updatedName, "", "", 0, 0, 0, 0, 0, false, 0L, 0))
+    }
 
-        if (savedInstanceState == null) {
-            mFragment = if (mIsVideo) VideoFragment() else PhotoFragment()
-            mFragment!!.listener = this
-            mFragment!!.arguments = bundle
+    private fun resolveRedirectFromScheme(uri: Uri, filename: String): IntentResolution? {
+        if (uri.scheme == "file") {
+            val filePath = uri.path ?: return IntentResolution.FinishEarly
+            return if (filename.contains('.')) {
+                IntentResolution.RedirectToViewPager(filePath, filePath)
+            } else {
+                IntentResolution.FinishEarly
+            }
+        }
+        val realPath = applicationContext.getRealPathFromURI(uri).orEmpty()
+        val canRedirect = realPath != uri.toString() &&
+            realPath.isNotEmpty() &&
+            uri.authority != "mms" &&
+            filename.contains('.')
+        val eligible = canRedirect && !shouldHidePath(realPath)
+        if (eligible && getDoesFilePathExist(realPath) && isFileTypeVisible(realPath)) {
+            return IntentResolution.RedirectToViewPager(realPath, uri.path)
+        }
+        return null
+    }
+
+    private fun shouldHidePath(realPath: String): Boolean {
+        val isFileFolderHidden = File(realPath).isHidden ||
+            File(realPath.getParentPath(), NOMEDIA).exists() ||
+            realPath.contains("/.")
+        return isRPlus() && !isExternalStorageManager() && isFileFolderHidden
+    }
+
+    private fun applyIntentResolution(resolution: IntentResolution, isFreshLaunch: Boolean) {
+        when (resolution) {
+            is IntentResolution.FinishEarly -> Unit
+            is IntentResolution.LaunchGesturePlayer -> launchGesturePlayer()
+            is IntentResolution.RedirectToViewPager -> {
+                binding.bottomActions.root.beGone()
+                resolution.rescanTarget?.let { rescanPaths(arrayListOf(it)) }
+                sendViewPagerIntent(resolution.realPath)
+                finish()
+            }
+            is IntentResolution.ShowMedium -> showResolvedMedium(resolution.medium, isFreshLaunch)
+        }
+    }
+
+    private fun showResolvedMedium(medium: Medium, isFreshLaunch: Boolean) {
+        showSystemUI()
+        mIsVideo = medium.type == TYPE_VIDEOS
+        mMedium = medium
+        val titleHtml = "<font color='${Color.WHITE.toHex()}'>${medium.name}</font>"
+        binding.fragmentViewerToolbar.title = Html.fromHtml(titleHtml)
+        if (isFreshLaunch && !supportFragmentManager.isStateSaved) {
+            val bundle = Bundle().apply { putSerializable(MEDIUM, medium) }
+            mFragment = (if (mIsVideo) VideoFragment() else PhotoFragment()).apply {
+                listener = this@PhotoVideoActivity
+                arguments = bundle
+            }
             supportFragmentManager.beginTransaction().replace(R.id.fragment_placeholder, mFragment!!).commit()
         }
-
         if (config.blackBackground) {
             binding.fragmentHolder.background = Color.BLACK.toDrawable()
         }
-
         mOriginalBrightness = window.updateBrightness(config.maxBrightness, mOriginalBrightness)
         initBottomActions()
     }
@@ -307,9 +368,6 @@ open class PhotoVideoActivity : BaseViewerActivity(), ViewPagerFragment.Fragment
     }
 
     private fun openViewPager(path: String) {
-        if (!intent.getBooleanExtra(IS_FROM_GALLERY, false)) {
-            MediaActivity.mMedia.clear()
-        }
         runOnUiThread {
             hideKeyboard()
             Intent(this, ViewPagerActivity::class.java).apply {

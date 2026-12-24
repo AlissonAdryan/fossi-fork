@@ -24,7 +24,6 @@ import com.bumptech.glide.Glide
 import com.bumptech.glide.load.DecodeFormat
 import com.bumptech.glide.load.engine.DiskCacheStrategy
 import com.bumptech.glide.request.RequestOptions
-import com.squareup.picasso.Picasso
 import org.fossify.commons.activities.BaseSimpleActivity
 import org.fossify.commons.dialogs.ConfirmationDialog
 import org.fossify.commons.dialogs.SecurityDialog
@@ -40,12 +39,14 @@ import org.fossify.gallery.activities.MediaActivity
 import org.fossify.gallery.activities.SettingsActivity
 import org.fossify.gallery.activities.SimpleActivity
 import org.fossify.gallery.activities.VideoPlayerActivity
+import org.fossify.gallery.databases.GalleryDatabase
 import org.fossify.gallery.dialogs.AllFilesPermissionDialog
 import org.fossify.gallery.dialogs.PickDirectoryDialog
 import org.fossify.gallery.dialogs.ResizeMultipleImagesDialog
 import org.fossify.gallery.dialogs.ResizeWithPathDialog
 import org.fossify.gallery.helpers.DIRECTORY
 import org.fossify.gallery.helpers.RECYCLE_BIN
+import org.fossify.gallery.helpers.SignatureNonceStore
 import org.fossify.gallery.helpers.TEMP_FOLDER_NAME
 import org.fossify.gallery.models.DateTaken
 import java.io.*
@@ -346,6 +347,7 @@ fun BaseSimpleActivity.tryDeleteFileDirItem(
 fun BaseSimpleActivity.movePathsInRecycleBin(paths: ArrayList<String>, callback: ((wasSuccess: Boolean) -> Unit)?) {
     ensureBackgroundThread {
         var pathsCnt = paths.size
+        val dbUpdates = ArrayList<Pair<String, Long>>(paths.size)
         val OTGPath = config.OTGPath
 
         for (source in paths) {
@@ -370,7 +372,7 @@ fun BaseSimpleActivity.movePathsInRecycleBin(paths: ArrayList<String>, callback:
                     out?.flush()
 
                     if (fileDocument.getItemSize(true) == copiedSize && getDoesFilePathExist(destination)) {
-                        mediaDB.updateDeleted("$RECYCLE_BIN$source", System.currentTimeMillis(), source)
+                        dbUpdates.add(source to System.currentTimeMillis())
                         pathsCnt--
                     }
                 } catch (e: Exception) {
@@ -386,7 +388,7 @@ fun BaseSimpleActivity.movePathsInRecycleBin(paths: ArrayList<String>, callback:
                 val lastModified = file.lastModified()
                 try {
                     if (file.copyRecursively(internalFile, true)) {
-                        mediaDB.updateDeleted("$RECYCLE_BIN$source", System.currentTimeMillis(), source)
+                        dbUpdates.add(source to System.currentTimeMillis())
                         pathsCnt--
 
                         if (config.keepLastModified && lastModified != 0L) {
@@ -396,6 +398,13 @@ fun BaseSimpleActivity.movePathsInRecycleBin(paths: ArrayList<String>, callback:
                 } catch (e: Exception) {
                     showErrorToast(e)
                     return@ensureBackgroundThread
+                }
+            }
+        }
+        if (dbUpdates.isNotEmpty()) {
+            GalleryDatabase.getInstance(applicationContext).runInTransaction {
+                for ((source, deletedTs) in dbUpdates) {
+                    mediaDB.updateDeleted("$RECYCLE_BIN$source", deletedTs, source)
                 }
             }
         }
@@ -410,6 +419,7 @@ fun BaseSimpleActivity.restoreRecycleBinPath(path: String, callback: () -> Unit)
 fun BaseSimpleActivity.restoreRecycleBinPaths(paths: ArrayList<String>, callback: () -> Unit) {
     ensureBackgroundThread {
         val newPaths = ArrayList<String>()
+        val dbUpdates = ArrayList<Pair<String, String>>(paths.size)
         var shownRestoringToPictures = false
         for (source in paths) {
             var destination = source.removePrefix(recycleBinPath)
@@ -442,36 +452,20 @@ fun BaseSimpleActivity.restoreRecycleBinPaths(paths: ArrayList<String>, callback
                 destination = newFile.path
             }
 
-            var inputStream: InputStream? = null
-            var out: OutputStream? = null
-            try {
-                out = getFileOutputStreamSync(destination, source.getMimeType())
-                inputStream = getFileInputStreamSync(source)
+            if (copyRestoredFile(source, destination, lastModified)) {
+                dbUpdates.add(
+                    destination.removePrefix(recycleBinPath) to
+                        "$RECYCLE_BIN${source.removePrefix(recycleBinPath)}"
+                )
+            }
+            newPaths.add(destination)
+        }
 
-                var copiedSize = 0L
-                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                var bytes = inputStream!!.read(buffer)
-                while (bytes >= 0) {
-                    out!!.write(buffer, 0, bytes)
-                    copiedSize += bytes
-                    bytes = inputStream.read(buffer)
+        if (dbUpdates.isNotEmpty()) {
+            GalleryDatabase.getInstance(applicationContext).runInTransaction {
+                for ((newPath, oldPath) in dbUpdates) {
+                    mediaDB.updateDeleted(newPath, 0, oldPath)
                 }
-
-                out?.flush()
-
-                if (File(source).length() == copiedSize) {
-                    mediaDB.updateDeleted(destination.removePrefix(recycleBinPath), 0, "$RECYCLE_BIN${source.removePrefix(recycleBinPath)}")
-                }
-                newPaths.add(destination)
-
-                if (config.keepLastModified && lastModified != 0L) {
-                    File(destination).setLastModified(lastModified)
-                }
-            } catch (e: Exception) {
-                showErrorToast(e)
-            } finally {
-                inputStream?.close()
-                out?.close()
             }
         }
 
@@ -482,6 +476,40 @@ fun BaseSimpleActivity.restoreRecycleBinPaths(paths: ArrayList<String>, callback
         rescanPaths(newPaths) {
             fixDateTaken(newPaths, false)
         }
+    }
+}
+
+private fun BaseSimpleActivity.copyRestoredFile(
+    source: String,
+    destination: String,
+    lastModified: Long
+): Boolean {
+    var inputStream: InputStream? = null
+    var out: OutputStream? = null
+    return try {
+        out = getFileOutputStreamSync(destination, source.getMimeType())
+        inputStream = getFileInputStreamSync(source)
+
+        var copiedSize = 0L
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        var bytes = inputStream!!.read(buffer)
+        while (bytes >= 0) {
+            out!!.write(buffer, 0, bytes)
+            copiedSize += bytes
+            bytes = inputStream.read(buffer)
+        }
+
+        out?.flush()
+        if (config.keepLastModified && lastModified != 0L) {
+            File(destination).setLastModified(lastModified)
+        }
+        File(source).length() == copiedSize
+    } catch (e: Exception) {
+        showErrorToast(e)
+        false
+    } finally {
+        inputStream?.close()
+        out?.close()
     }
 }
 
@@ -743,13 +771,7 @@ fun Activity.fileRotatedSuccessfully(path: String, lastModified: Long) {
         updateLastModified(path, lastModified)
     }
 
-    Picasso.get().invalidate(path.getFileKey(lastModified))
-    // we cannot refresh a specific image in Glide Cache, so just clear it all
-    val glide = Glide.get(applicationContext)
-    glide.clearDiskCache()
-    runOnUiThread {
-        glide.clearMemory()
-    }
+    SignatureNonceStore.bump(path)
 }
 
 fun BaseSimpleActivity.copyFile(source: String, destination: String) {

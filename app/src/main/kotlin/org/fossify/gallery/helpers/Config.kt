@@ -3,8 +3,6 @@ package org.fossify.gallery.helpers
 import android.content.Context
 import android.content.res.Configuration
 import android.os.Environment
-import com.google.gson.Gson
-import com.google.gson.reflect.TypeToken
 import org.fossify.commons.helpers.BaseConfig
 import org.fossify.commons.helpers.PROTECTION_PATTERN
 import org.fossify.commons.helpers.SORT_BY_DATE_MODIFIED
@@ -12,12 +10,20 @@ import org.fossify.commons.helpers.SORT_DESCENDING
 import org.fossify.commons.helpers.VIEW_TYPE_GRID
 import org.fossify.gallery.R
 import org.fossify.gallery.models.AlbumCover
+import org.json.JSONArray
 import java.util.Arrays
 import java.util.Locale
 
 class Config(context: Context) : BaseConfig(context) {
     companion object {
-        fun newInstance(context: Context) = Config(context)
+        @Volatile
+        private var instance: Config? = null
+
+        fun newInstance(context: Context): Config {
+            return instance ?: synchronized(this) {
+                instance ?: Config(context.applicationContext).also { instance = it }
+            }
+        }
     }
 
     var directorySorting: Int
@@ -66,7 +72,8 @@ class Config(context: Context) : BaseConfig(context) {
         get() = prefs.getBoolean(HIDE_FOLDER_TOOLTIP_SHOWN, false)
         set(wasShown) = prefs.edit().putBoolean(HIDE_FOLDER_TOOLTIP_SHOWN, wasShown).apply()
 
-    var shouldShowHidden = showHiddenMedia || temporarilyShowHidden
+    val shouldShowHidden: Boolean
+        get() = showHiddenMedia || temporarilyShowHidden
 
     var showHiddenMedia: Boolean
         get() = prefs.getBoolean(SHOW_HIDDEN_MEDIA, false)
@@ -304,13 +311,43 @@ class Config(context: Context) : BaseConfig(context) {
         }
     )
 
+    @Volatile
+    private var cachedAlbumCovers: ArrayList<AlbumCover>? = null
+
     var albumCovers: String
         get() = prefs.getString(ALBUM_COVERS, "")!!
-        set(albumCovers) = prefs.edit().putString(ALBUM_COVERS, albumCovers).apply()
+        set(albumCovers) {
+            cachedAlbumCovers = null
+            prefs.edit().putString(ALBUM_COVERS, albumCovers).apply()
+        }
 
     fun parseAlbumCovers(): ArrayList<AlbumCover> {
-        val listType = object : TypeToken<List<AlbumCover>>() {}.type
-        return Gson().fromJson<ArrayList<AlbumCover>>(albumCovers, listType) ?: ArrayList(1)
+        val cached = cachedAlbumCovers
+        if (cached != null) {
+            return ArrayList(cached)
+        }
+        val parsed = parseAlbumCoversJson(albumCovers)
+        cachedAlbumCovers = parsed
+        return ArrayList(parsed)
+    }
+
+    private fun parseAlbumCoversJson(raw: String): ArrayList<AlbumCover> {
+        val parsed = ArrayList<AlbumCover>()
+        if (raw.isBlank()) {
+            return parsed
+        }
+        try {
+            val jsonArray = JSONArray(raw)
+            for (i in 0 until jsonArray.length()) {
+                val obj = jsonArray.optJSONObject(i) ?: continue
+                val path = obj.optString("path")
+                if (path.isNotEmpty()) {
+                    parsed.add(AlbumCover(path, obj.optString("tmb")))
+                }
+            }
+        } catch (ignored: Exception) {
+        }
+        return parsed
     }
 
     var hideSystemUI: Boolean
@@ -444,12 +481,13 @@ class Config(context: Context) : BaseConfig(context) {
     var rememberLastVideoPosition: Boolean
         get() = prefs.getBoolean(REMEMBER_LAST_VIDEO_POSITION, false)
         set(rememberLastVideoPosition) {
+            val editor = prefs.edit()
             if (!rememberLastVideoPosition) {
                 getAllLastVideoPositions().forEach {
-                    prefs.edit().remove(it.key).apply()
+                    editor.remove(it.key)
                 }
             }
-            prefs.edit().putBoolean(REMEMBER_LAST_VIDEO_POSITION, rememberLastVideoPosition).apply()
+            editor.putBoolean(REMEMBER_LAST_VIDEO_POSITION, rememberLastVideoPosition).apply()
         }
 
     var visibleBottomActions: Int
@@ -458,7 +496,7 @@ class Config(context: Context) : BaseConfig(context) {
 
     // if a user hides a folder, then enables temporary hidden folder displaying, make sure we show it properly
     var everShownFolders: Set<String>
-        get() = prefs.getStringSet(EVER_SHOWN_FOLDERS, getEverShownFolders())!!
+        get() = prefs.getStringSet(EVER_SHOWN_FOLDERS, null) ?: getEverShownFolders()
         set(everShownFolders) = prefs.edit().putStringSet(EVER_SHOWN_FOLDERS, everShownFolders).apply()
 
     private fun getEverShownFolders() = hashSetOf(
@@ -541,7 +579,7 @@ class Config(context: Context) : BaseConfig(context) {
         get() = prefs.getBoolean(SHOW_NOTCH, true)
         set(showNotch) = prefs.edit().putBoolean(SHOW_NOTCH, showNotch).apply()
 
-    val showNotchFlow = ::showNotch.asFlowNonNull(true)
+    val showNotchFlow by lazy { ::showNotch.asFlowNonNull(true) }
 
     var spamFoldersChecked: Boolean
         get() = prefs.getBoolean(SPAM_FOLDERS_CHECKED, false)
@@ -602,4 +640,23 @@ class Config(context: Context) : BaseConfig(context) {
     var showPermissionRationale: Boolean
         get() = prefs.getBoolean(SHOW_PERMISSION_RATIONALE, false)
         set(showPermissionRationale) = prefs.edit().putBoolean(SHOW_PERMISSION_RATIONALE, showPermissionRationale).apply()
+
+    var lastMediaStoreVersion: String
+        get() = prefs.getString(LAST_MEDIA_STORE_VERSION, "") ?: ""
+        set(version) = prefs.edit().putString(LAST_MEDIA_STORE_VERSION, version).apply()
+
+    var lastMediaStoreGeneration: Long
+        get() = prefs.getLong(LAST_MEDIA_STORE_GENERATION, 0L)
+        set(generation) = prefs.edit().putLong(LAST_MEDIA_STORE_GENERATION, generation).apply()
+
+    var lastMediaSyncSec: Long
+        get() = prefs.getLong(LAST_MEDIA_SYNC_SEC, 0L)
+        set(syncSec) = prefs.edit().putLong(LAST_MEDIA_SYNC_SEC, syncSec).apply()
+
+    fun resetMediaSyncState() {
+        prefs.edit()
+            .putLong(LAST_MEDIA_STORE_GENERATION, 0L)
+            .putLong(LAST_MEDIA_SYNC_SEC, 0L)
+            .apply()
+    }
 }

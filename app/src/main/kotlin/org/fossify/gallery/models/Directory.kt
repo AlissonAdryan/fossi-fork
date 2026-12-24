@@ -7,11 +7,15 @@ import org.fossify.commons.extensions.formatDate
 import org.fossify.commons.extensions.formatSize
 import org.fossify.commons.helpers.*
 import org.fossify.gallery.helpers.RECYCLE_BIN
+import org.fossify.gallery.helpers.SignatureNonceStore
 
-@Entity(tableName = "directories", indices = [Index(value = ["path"], unique = true)])
+@Entity(
+    tableName = "directories",
+    indices = [Index(value = ["path"], unique = true, name = "index_directories_path")]
+)
 data class Directory(
     @PrimaryKey(autoGenerate = true) var id: Long?,
-    @ColumnInfo(name = "path") var path: String,
+    @ColumnInfo(name = "path", collate = ColumnInfo.NOCASE) var path: String,
     @ColumnInfo(name = "thumbnail") var tmb: String,
     @ColumnInfo(name = "filename") var name: String,
     @ColumnInfo(name = "media_count") var mediaCnt: Int,
@@ -43,5 +47,5 @@ data class Directory(
 
     fun isRecycleBin() = path == RECYCLE_BIN
 
-    fun getKey() = ObjectKey("$path-$modified")
+    fun getKey() = ObjectKey("$path-$tmb-$modified-${SignatureNonceStore.getRevision(tmb)}")
 }

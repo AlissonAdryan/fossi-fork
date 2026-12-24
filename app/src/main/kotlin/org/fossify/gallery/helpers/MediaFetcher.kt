@@ -23,62 +23,91 @@ import java.util.Calendar
 import java.util.Locale
 
 class MediaFetcher(val context: Context) {
+    @Volatile
     var shouldStop = false
 
     // on Android 11 we fetch all files at once from MediaStore and have it split by folder, use it if available
+    @Suppress("LongParameterList", "CyclomaticComplexMethod", "NestedBlockDepth")
     fun getFilesFrom(
-        curPath: String, isPickImage: Boolean, isPickVideo: Boolean, getProperDateTaken: Boolean, getProperLastModified: Boolean,
-        getProperFileSize: Boolean, favoritePaths: ArrayList<String>, getVideoDurations: Boolean,
-        lastModifieds: HashMap<String, Long>, dateTakens: HashMap<String, Long>, android11Files: HashMap<String, ArrayList<Medium>>?
+        curPath: String,
+        isPickImage: Boolean,
+        isPickVideo: Boolean,
+        getProperDateTaken: Boolean,
+        getProperLastModified: Boolean,
+        getProperFileSize: Boolean,
+        favoritePaths: Collection<String>,
+        getVideoDurations: Boolean,
+        lastModifieds: Map<String, Long>,
+        dateTakens: Map<String, Long>,
+        android11Files: HashMap<String, ArrayList<Medium>>?,
+        shouldSort: Boolean = true
     ): ArrayList<Medium> {
         val filterMedia = context.config.filterMedia
         if (filterMedia == 0) {
             return ArrayList()
         }
 
+        val favoriteSet = favoritePaths as? Set<String> ?: favoritePaths.toHashSet()
         val curMedia = ArrayList<Medium>()
         if (context.isPathOnOTG(curPath)) {
             if (context.hasOTGConnected()) {
-                val newMedia = getMediaOnOTG(curPath, isPickImage, isPickVideo, filterMedia, favoritePaths, getVideoDurations)
+                val newMedia = getMediaOnOTG(
+                    curPath, isPickImage, isPickVideo, filterMedia, favoriteSet, getVideoDurations
+                )
                 curMedia.addAll(newMedia)
             }
         } else {
             if (curPath != FAVORITES && curPath != RECYCLE_BIN && isRPlus() && !isExternalStorageManager()) {
-                if (android11Files?.containsKey(curPath.lowercase(Locale.getDefault())) == true) {
-                    curMedia.addAll(android11Files[curPath.lowercase(Locale.getDefault())]!!)
+                val lowerPath = curPath.lowercase(Locale.getDefault())
+                if (android11Files?.containsKey(lowerPath) == true) {
+                    curMedia.addAll(android11Files[lowerPath]!!)
                 } else if (android11Files == null) {
-                    val files = getAndroid11FolderMedia(isPickImage, isPickVideo, favoritePaths, false, getProperDateTaken, dateTakens)
-                    if (files.containsKey(curPath.lowercase(Locale.getDefault()))) {
-                        curMedia.addAll(files[curPath.lowercase(Locale.getDefault())]!!)
-                    }
+                    val files = getAndroid11FolderMedia(
+                        isPickImage, isPickVideo, favoriteSet, false, getProperDateTaken, dateTakens
+                    )
+                    files[lowerPath]?.let { curMedia.addAll(it) }
                 }
             }
 
             if (curMedia.isEmpty()) {
                 val newMedia = getMediaInFolder(
-                    curPath, isPickImage, isPickVideo, filterMedia, getProperDateTaken, getProperLastModified, getProperFileSize,
-                    favoritePaths, getVideoDurations, lastModifieds.clone() as HashMap<String, Long>, dateTakens.clone() as HashMap<String, Long>
+                    curPath, isPickImage, isPickVideo, filterMedia, getProperDateTaken, getProperLastModified,
+                    getProperFileSize, favoriteSet, getVideoDurations, lastModifieds, dateTakens
                 )
 
                 if (curPath == FAVORITES && isRPlus() && !isExternalStorageManager()) {
-                    val files =
-                        getAndroid11FolderMedia(isPickImage, isPickVideo, favoritePaths, true, getProperDateTaken, dateTakens.clone() as HashMap<String, Long>)
-                    newMedia.forEach { newMedium ->
-                        for ((folder, media) in files) {
-                            media.forEach { medium ->
-                                if (medium.path == newMedium.path) {
-                                    newMedium.size = medium.size
-                                }
-                            }
-                        }
-                    }
+                    fixFavoriteSizes(newMedia, isPickImage, isPickVideo, favoriteSet, getProperDateTaken, dateTakens)
                 }
                 curMedia.addAll(newMedia)
             }
         }
 
-        sortMedia(curMedia, context.config.getFolderSorting(curPath))
+        if (shouldSort) {
+            sortMedia(curMedia, context.config.getFolderSorting(curPath))
+        }
         return curMedia
+    }
+
+    private fun fixFavoriteSizes(
+        newMedia: ArrayList<Medium>,
+        isPickImage: Boolean,
+        isPickVideo: Boolean,
+        favoriteSet: Set<String>,
+        getProperDateTaken: Boolean,
+        dateTakens: Map<String, Long>
+    ) {
+        val files = getAndroid11FolderMedia(
+            isPickImage, isPickVideo, favoriteSet, true, getProperDateTaken, dateTakens
+        )
+        val sizeByPath = HashMap<String, Long>()
+        for (folderMedia in files.values) {
+            for (medium in folderMedia) {
+                sizeByPath[medium.path] = medium.size
+            }
+        }
+        for (newMedium in newMedia) {
+            sizeByPath[newMedium.path]?.let { newMedium.size = it }
+        }
     }
 
     fun getFoldersToScan(): ArrayList<String> {
@@ -91,13 +120,11 @@ class MediaFetcher(val context: Context) {
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES).toString()
             ).filter { context.getDoesFilePathExist(it, OTGPath) })
 
-            val filterMedia = context.config.filterMedia
             val uri = Files.getContentUri("external")
             val projection = arrayOf(Images.Media.DATA)
-            val selection = getSelectionQuery(filterMedia)
-            val selectionArgs = getSelectionArgsQuery(filterMedia).toTypedArray()
-            val cursor = context.contentResolver.query(uri, projection, selection, selectionArgs, null)
-            folders.addAll(parseCursor(cursor!!))
+            val selection = MediaSyncEngine.buildMediaStoreSelection()
+            val cursor = context.contentResolver.query(uri, projection, selection, null, null)
+            cursor?.let { folders.addAll(parseCursor(it)) }
 
             val config = context.config
             val shouldShowHidden = config.shouldShowHidden
@@ -112,13 +139,8 @@ class MediaFetcher(val context: Context) {
             val folderNoMediaStatuses = HashMap<String, Boolean>()
             val distinctPathsMap = HashMap<String, String>()
             val distinctPaths = folders.distinctBy {
-                when {
-                    distinctPathsMap.containsKey(it) -> distinctPathsMap[it]
-                    else -> {
-                        val distinct = it.getDistinctPath()
-                        distinctPathsMap[it.getParentPath()] = distinct.getParentPath()
-                        distinct
-                    }
+                distinctPathsMap[it] ?: it.getDistinctPath().also { distinct ->
+                    distinctPathsMap[it] = distinct
                 }
             }
 
@@ -176,78 +198,6 @@ class MediaFetcher(val context: Context) {
         return parents
     }
 
-    private fun getSelectionQuery(filterMedia: Int): String {
-        val query = StringBuilder()
-        if (filterMedia and TYPE_IMAGES != 0) {
-            photoExtensions.forEach {
-                query.append("${Images.Media.DATA} LIKE ? OR ")
-            }
-        }
-
-        if (filterMedia and TYPE_PORTRAITS != 0) {
-            query.append("${Images.Media.DATA} LIKE ? OR ")
-            query.append("${Images.Media.DATA} LIKE ? OR ")
-        }
-
-        if (filterMedia and TYPE_VIDEOS != 0) {
-            videoExtensions.forEach {
-                query.append("${Images.Media.DATA} LIKE ? OR ")
-            }
-        }
-
-        if (filterMedia and TYPE_GIFS != 0) {
-            query.append("${Images.Media.DATA} LIKE ? OR ")
-        }
-
-        if (filterMedia and TYPE_RAWS != 0) {
-            rawExtensions.forEach {
-                query.append("${Images.Media.DATA} LIKE ? OR ")
-            }
-        }
-
-        if (filterMedia and TYPE_SVGS != 0) {
-            query.append("${Images.Media.DATA} LIKE ? OR ")
-        }
-
-        return query.toString().trim().removeSuffix("OR")
-    }
-
-    private fun getSelectionArgsQuery(filterMedia: Int): ArrayList<String> {
-        val args = ArrayList<String>()
-        if (filterMedia and TYPE_IMAGES != 0) {
-            photoExtensions.forEach {
-                args.add("%$it")
-            }
-        }
-
-        if (filterMedia and TYPE_PORTRAITS != 0) {
-            args.add("%.jpg")
-            args.add("%.jpeg")
-        }
-
-        if (filterMedia and TYPE_VIDEOS != 0) {
-            videoExtensions.forEach {
-                args.add("%$it")
-            }
-        }
-
-        if (filterMedia and TYPE_GIFS != 0) {
-            args.add("%.gif")
-        }
-
-        if (filterMedia and TYPE_RAWS != 0) {
-            rawExtensions.forEach {
-                args.add("%$it")
-            }
-        }
-
-        if (filterMedia and TYPE_SVGS != 0) {
-            args.add("%.svg")
-        }
-
-        return args
-    }
-
     private fun parseCursor(cursor: Cursor): LinkedHashSet<String> {
         val foldersToIgnore = arrayListOf("/storage/emulated/legacy")
         val config = context.config
@@ -284,17 +234,26 @@ class MediaFetcher(val context: Context) {
         }
     }
 
+    @Suppress("LongParameterList", "CyclomaticComplexMethod", "NestedBlockDepth")
     private fun getMediaInFolder(
-        folder: String, isPickImage: Boolean, isPickVideo: Boolean, filterMedia: Int, getProperDateTaken: Boolean,
-        getProperLastModified: Boolean, getProperFileSize: Boolean, favoritePaths: ArrayList<String>,
-        getVideoDurations: Boolean, lastModifieds: HashMap<String, Long>, dateTakens: HashMap<String, Long>
+        folder: String,
+        isPickImage: Boolean,
+        isPickVideo: Boolean,
+        filterMedia: Int,
+        getProperDateTaken: Boolean,
+        getProperLastModified: Boolean,
+        getProperFileSize: Boolean,
+        favoritePaths: Set<String>,
+        getVideoDurations: Boolean,
+        lastModifieds: Map<String, Long>,
+        dateTakens: Map<String, Long>
     ): ArrayList<Medium> {
         val media = ArrayList<Medium>()
         val isRecycleBin = folder == RECYCLE_BIN
-        val deletedMedia = if (isRecycleBin) {
-            context.getUpdatedDeletedMedia()
+        val deletedByPath = if (isRecycleBin) {
+            context.getUpdatedDeletedMedia().associateBy { it.path }
         } else {
-            ArrayList()
+            emptyMap()
         }
 
         val config = context.config
@@ -306,9 +265,10 @@ class MediaFetcher(val context: Context) {
 
         val files = when (folder) {
             FAVORITES -> favoritePaths.filter { showHidden || !it.contains("/.") }.map { File(it) }.toMutableList() as ArrayList<File>
-            RECYCLE_BIN -> deletedMedia.map { File(it.path) }.toMutableList() as ArrayList<File>
+            RECYCLE_BIN -> deletedByPath.keys.map { File(it) }.toMutableList() as ArrayList<File>
             else -> File(folder).listFiles()?.toMutableList() ?: return media
         }
+        val filePathSet = if (showPortraits) files.mapTo(HashSet(files.size)) { it.absolutePath } else emptySet()
 
         for (curFile in files) {
             var file = curFile
@@ -328,7 +288,7 @@ class MediaFetcher(val context: Context) {
                 if (showPortraits && file.name.startsWith("img_", true) && file.isDirectory) {
                     val portraitFiles = file.listFiles() ?: continue
                     val cover = portraitFiles.firstOrNull { it.name.contains("cover", true) } ?: portraitFiles.firstOrNull()
-                    if (cover != null && !files.contains(cover)) {
+                    if (cover != null && !filePathSet.contains(cover.absolutePath)) {
                         file = cover
                         path = cover.absolutePath
                         isPortrait = true
@@ -377,34 +337,15 @@ class MediaFetcher(val context: Context) {
             }
 
             if (isRecycleBin) {
-                deletedMedia.firstOrNull { it.path == path }?.apply {
-                    media.add(this)
-                }
+                deletedByPath[path]?.let { media.add(it) }
             } else {
-                var lastModified: Long
-                var newLastModified = lastModifieds.remove(path)
-                if (newLastModified == null) {
-                    newLastModified = if (getProperLastModified) {
-                        file.lastModified()
-                    } else {
-                        0L
-                    }
-                }
-                lastModified = newLastModified
-
-                var dateTaken = lastModified
+                val lastModified = lastModifieds[path] ?: if (getProperLastModified) file.lastModified() else 0L
                 val videoDuration = if (getVideoDurations && isVideo) context.getDuration(path) ?: 0 else 0
 
-                if (getProperDateTaken) {
-                    var newDateTaken = dateTakens.remove(path)
-                    if (newDateTaken == null) {
-                        newDateTaken = if (getProperLastModified) {
-                            lastModified
-                        } else {
-                            file.lastModified()
-                        }
-                    }
-                    dateTaken = newDateTaken
+                val dateTaken = if (getProperDateTaken) {
+                    dateTakens[path] ?: if (getProperLastModified) lastModified else file.lastModified()
+                } else {
+                    lastModified
                 }
 
                 val type = when {
@@ -417,7 +358,10 @@ class MediaFetcher(val context: Context) {
                 }
 
                 val isFavorite = favoritePaths.contains(path)
-                val medium = Medium(null, filename, path, file.parent, lastModified, dateTaken, size, type, videoDuration, isFavorite, 0L, 0L)
+                val medium = Medium(
+                    null, filename, path, file.parent ?: "", lastModified, dateTaken,
+                    size, type, videoDuration, isFavorite, 0L, 0L
+                )
                 media.add(medium)
             }
         }
@@ -425,18 +369,20 @@ class MediaFetcher(val context: Context) {
         return media
     }
 
+    @Suppress("CyclomaticComplexMethod")
     fun getAndroid11FolderMedia(
         isPickImage: Boolean,
         isPickVideo: Boolean,
-        favoritePaths: ArrayList<String>,
+        favoritePaths: Collection<String>,
         getFavoritePathsOnly: Boolean,
         getProperDateTaken: Boolean,
-        dateTakens: HashMap<String, Long>
+        dateTakens: Map<String, Long>
     ): HashMap<String, ArrayList<Medium>> {
         val media = HashMap<String, ArrayList<Medium>>()
         if (!isRPlus() || Environment.isExternalStorageManager()) {
             return media
         }
+        val favoriteSet = favoritePaths as? Set<String> ?: favoritePaths.toHashSet()
 
         val filterMedia = context.config.filterMedia
         val showHidden = context.config.shouldShowHidden
@@ -452,8 +398,9 @@ class MediaFetcher(val context: Context) {
         )
 
         val uri = Files.getContentUri("external")
+        val selection = MediaSyncEngine.buildMediaStoreSelection()
 
-        context.queryCursor(uri, projection) { cursor ->
+        context.queryCursor(uri, projection, selection) { cursor ->
             if (shouldStop) {
                 return@queryCursor
             }
@@ -462,7 +409,7 @@ class MediaFetcher(val context: Context) {
                 val mediaStoreId = cursor.getLongValue(Images.Media._ID)
                 val filename = cursor.getStringValue(Images.Media.DISPLAY_NAME)
                 val path = cursor.getStringValue(Images.Media.DATA)
-                if (getFavoritePathsOnly && !favoritePaths.contains(path)) {
+                if (getFavoritePathsOnly && !favoriteSet.contains(path)) {
                     return@queryCursor
                 }
 
@@ -513,7 +460,7 @@ class MediaFetcher(val context: Context) {
                 var dateTaken = cursor.getLongValue(Images.Media.DATE_TAKEN)
 
                 if (getProperDateTaken) {
-                    dateTaken = dateTakens.remove(path) ?: lastModified
+                    dateTaken = dateTakens[path] ?: lastModified
                 }
 
                 if (dateTaken == 0L) {
@@ -521,7 +468,7 @@ class MediaFetcher(val context: Context) {
                 }
 
                 val videoDuration = Math.round(cursor.getIntValue(MediaStore.MediaColumns.DURATION) / 1000.toDouble()).toInt()
-                val isFavorite = favoritePaths.contains(path)
+                val isFavorite = favoriteSet.contains(path)
                 val medium =
                     Medium(null, filename, path, path.getParentPath(), lastModified, dateTaken, size, type, videoDuration, isFavorite, 0L, mediaStoreId)
                 val parent = medium.parentPath.lowercase(Locale.getDefault())
@@ -538,8 +485,13 @@ class MediaFetcher(val context: Context) {
         return media
     }
 
+    @Suppress("CyclomaticComplexMethod")
     private fun getMediaOnOTG(
-        folder: String, isPickImage: Boolean, isPickVideo: Boolean, filterMedia: Int, favoritePaths: ArrayList<String>,
+        folder: String,
+        isPickImage: Boolean,
+        isPickVideo: Boolean,
+        filterMedia: Int,
+        favoritePaths: Set<String>,
         getVideoDurations: Boolean
     ): ArrayList<Medium> {
         val media = ArrayList<Medium>()
@@ -599,7 +551,7 @@ class MediaFetcher(val context: Context) {
             val path = Uri.decode(
                 file.uri.toString().replaceFirst("${context.config.OTGTreeUri}/document/${context.config.OTGPartition}%3A", "${context.config.OTGPath}/")
             )
-            val videoDuration = if (getVideoDurations) context.getDuration(path) ?: 0 else 0
+            val videoDuration = if (getVideoDurations && isVideo) context.getDuration(path) ?: 0 else 0
             val isFavorite = favoritePaths.contains(path)
             val medium = Medium(null, filename, path, folder, dateModified, dateTaken, size, type, videoDuration, isFavorite, 0L, 0L)
             media.add(medium)
@@ -611,23 +563,29 @@ class MediaFetcher(val context: Context) {
     fun getFolderDateTakens(folder: String): HashMap<String, Long> {
         val dateTakens = HashMap<String, Long>()
         if (folder != FAVORITES) {
+            val cleanFolder = folder.trimEnd('/')
             val projection = arrayOf(
+                Images.Media.DATA,
                 Images.Media.DISPLAY_NAME,
                 Images.Media.DATE_TAKEN
             )
 
             val uri = Files.getContentUri("external")
-            val selection = "${Images.Media.DATA} LIKE ? AND ${Images.Media.DATA} NOT LIKE ?"
-            val selectionArgs = arrayOf("$folder/%", "$folder/%/%")
+            val selection = "${Images.Media.BUCKET_ID} = ?"
+            val selectionArgs = arrayOf(MediaSyncEngine.computeBucketId(cleanFolder).toString())
 
             context.queryCursor(uri, projection, selection, selectionArgs) { cursor ->
                 try {
+                    val path = cursor.getStringValue(Images.Media.DATA) ?: return@queryCursor
+                    if (!path.getParentPath().equals(cleanFolder, true)) {
+                        return@queryCursor
+                    }
                     val dateTaken = cursor.getLongValue(Images.Media.DATE_TAKEN)
                     if (dateTaken != 0L) {
                         val name = cursor.getStringValue(Images.Media.DISPLAY_NAME)
-                        dateTakens["$folder/$name"] = dateTaken
+                        dateTakens["$cleanFolder/$name"] = dateTaken
                     }
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                 }
             }
         }
@@ -638,7 +596,7 @@ class MediaFetcher(val context: Context) {
             } else {
                 context.dateTakensDB.getDateTakensFromPath(folder)
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             return dateTakens
         }
 
@@ -657,16 +615,17 @@ class MediaFetcher(val context: Context) {
         )
 
         val uri = Files.getContentUri("external")
+        val selection = MediaSyncEngine.buildMediaStoreSelection()
 
         try {
-            context.queryCursor(uri, projection) { cursor ->
+            context.queryCursor(uri, projection, selection) { cursor ->
                 try {
                     val dateTaken = cursor.getLongValue(Images.Media.DATE_TAKEN)
                     if (dateTaken != 0L) {
                         val path = cursor.getStringValue(Images.Media.DATA)
                         dateTakens[path] = dateTaken
                     }
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                 }
             }
 
@@ -675,7 +634,7 @@ class MediaFetcher(val context: Context) {
             dateTakenValues.forEach {
                 dateTakens[it.fullPath] = it.taken
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
         }
 
         return dateTakens
@@ -684,23 +643,29 @@ class MediaFetcher(val context: Context) {
     fun getFolderLastModifieds(folder: String): HashMap<String, Long> {
         val lastModifieds = HashMap<String, Long>()
         if (folder != FAVORITES) {
+            val cleanFolder = folder.trimEnd('/')
             val projection = arrayOf(
+                Images.Media.DATA,
                 Images.Media.DISPLAY_NAME,
                 Images.Media.DATE_MODIFIED
             )
 
             val uri = Files.getContentUri("external")
-            val selection = "${Images.Media.DATA} LIKE ? AND ${Images.Media.DATA} NOT LIKE ?"
-            val selectionArgs = arrayOf("$folder/%", "$folder/%/%")
+            val selection = "${Images.Media.BUCKET_ID} = ?"
+            val selectionArgs = arrayOf(MediaSyncEngine.computeBucketId(cleanFolder).toString())
 
             context.queryCursor(uri, projection, selection, selectionArgs) { cursor ->
                 try {
+                    val path = cursor.getStringValue(Images.Media.DATA) ?: return@queryCursor
+                    if (!path.getParentPath().equals(cleanFolder, true)) {
+                        return@queryCursor
+                    }
                     val lastModified = cursor.getLongValue(Images.Media.DATE_MODIFIED) * 1000
                     if (lastModified != 0L) {
                         val name = cursor.getStringValue(Images.Media.DISPLAY_NAME)
-                        lastModifieds["$folder/$name"] = lastModified
+                        lastModifieds["$cleanFolder/$name"] = lastModified
                     }
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                 }
             }
         }
@@ -716,19 +681,20 @@ class MediaFetcher(val context: Context) {
         )
 
         val uri = Files.getContentUri("external")
+        val selection = MediaSyncEngine.buildMediaStoreSelection()
 
         try {
-            context.queryCursor(uri, projection) { cursor ->
+            context.queryCursor(uri, projection, selection) { cursor ->
                 try {
                     val lastModified = cursor.getLongValue(Images.Media.DATE_MODIFIED) * 1000
                     if (lastModified != 0L) {
                         val path = cursor.getStringValue(Images.Media.DATA)
                         lastModifieds[path] = lastModified
                     }
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                 }
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
         }
 
         return lastModifieds
@@ -737,23 +703,29 @@ class MediaFetcher(val context: Context) {
     private fun getFolderSizes(folder: String): HashMap<String, Long> {
         val sizes = HashMap<String, Long>()
         if (folder != FAVORITES) {
+            val cleanFolder = folder.trimEnd('/')
             val projection = arrayOf(
+                Images.Media.DATA,
                 Images.Media.DISPLAY_NAME,
                 Images.Media.SIZE
             )
 
             val uri = Files.getContentUri("external")
-            val selection = "${Images.Media.DATA} LIKE ? AND ${Images.Media.DATA} NOT LIKE ?"
-            val selectionArgs = arrayOf("$folder/%", "$folder/%/%")
+            val selection = "${Images.Media.BUCKET_ID} = ?"
+            val selectionArgs = arrayOf(MediaSyncEngine.computeBucketId(cleanFolder).toString())
 
             context.queryCursor(uri, projection, selection, selectionArgs) { cursor ->
                 try {
+                    val path = cursor.getStringValue(Images.Media.DATA) ?: return@queryCursor
+                    if (!path.getParentPath().equals(cleanFolder, true)) {
+                        return@queryCursor
+                    }
                     val size = cursor.getLongValue(Images.Media.SIZE)
                     if (size != 0L) {
                         val name = cursor.getStringValue(Images.Media.DISPLAY_NAME)
-                        sizes["$folder/$name"] = size
+                        sizes["$cleanFolder/$name"] = size
                     }
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                 }
             }
         }
@@ -767,35 +739,37 @@ class MediaFetcher(val context: Context) {
             return
         }
 
-        media.sortWith { o1, o2 ->
-            o1 as Medium
-            o2 as Medium
-            var result = when {
-                sorting and SORT_BY_NAME != 0 -> {
-                    if (sorting and SORT_USE_NUMERIC_VALUE != 0) {
-                        AlphanumericComparator().compare(o1.name.normalizeString().lowercase(Locale.getDefault()), o2.name.normalizeString().lowercase(Locale.getDefault()))
-                    } else {
-                        o1.name.normalizeString().lowercase(Locale.getDefault()).compareTo(o2.name.normalizeString().lowercase(Locale.getDefault()))
-                    }
-                }
-
-                sorting and SORT_BY_PATH != 0 -> {
-                    if (sorting and SORT_USE_NUMERIC_VALUE != 0) {
-                        AlphanumericComparator().compare(o1.path.lowercase(Locale.getDefault()), o2.path.lowercase(Locale.getDefault()))
-                    } else {
-                        o1.path.lowercase(Locale.getDefault()).compareTo(o2.path.lowercase(Locale.getDefault()))
-                    }
-                }
-
-                sorting and SORT_BY_SIZE != 0 -> o1.size.compareTo(o2.size)
-                sorting and SORT_BY_DATE_MODIFIED != 0 -> o1.modified.compareTo(o2.modified)
-                else -> o1.taken.compareTo(o2.taken)
+        val isDescending = sorting and SORT_DESCENDING != 0
+        val useNumeric = sorting and SORT_USE_NUMERIC_VALUE != 0
+        when {
+            sorting and SORT_BY_NAME != 0 -> {
+                FastAlphanumericComparator.sortByKey(media, useNumeric, isDescending) { it.name }
             }
 
-            if (sorting and SORT_DESCENDING != 0) {
-                result *= -1
+            sorting and SORT_BY_PATH != 0 -> {
+                FastAlphanumericComparator.sortByKey(media, useNumeric, isDescending) { it.path }
             }
-            result
+
+            sorting and SORT_BY_SIZE != 0 -> {
+                media.sortWith { o1, o2 ->
+                    val cmp = o1.size.compareTo(o2.size)
+                    if (isDescending) -cmp else cmp
+                }
+            }
+
+            sorting and SORT_BY_DATE_MODIFIED != 0 -> {
+                media.sortWith { o1, o2 ->
+                    val cmp = o1.modified.compareTo(o2.modified)
+                    if (isDescending) -cmp else cmp
+                }
+            }
+
+            else -> {
+                media.sortWith { o1, o2 ->
+                    val cmp = o1.taken.compareTo(o2.taken)
+                    if (isDescending) -cmp else cmp
+                }
+            }
         }
     }
 
@@ -803,82 +777,119 @@ class MediaFetcher(val context: Context) {
         val pathToCheck = if (path.isEmpty()) SHOW_ALL else path
         val currentGrouping = context.config.getFolderGrouping(pathToCheck)
         if (currentGrouping and GROUP_BY_NONE != 0) {
+            @Suppress("UNCHECKED_CAST")
             return media as ArrayList<ThumbnailItem>
         }
 
-        val thumbnailItems = ArrayList<ThumbnailItem>()
+        val thumbnailItems = ArrayList<ThumbnailItem>(media.size)
         if (context.config.scrollHorizontally) {
             media.mapTo(thumbnailItems) { it }
             return thumbnailItems
         }
 
-        val mediumGroups = LinkedHashMap<String, ArrayList<Medium>>()
-        media.forEach {
-            val key = it.getGroupingKey(currentGrouping)
-            if (!mediumGroups.containsKey(key)) {
-                mediumGroups[key] = ArrayList()
-            }
-            mediumGroups[key]!!.add(it)
-        }
+        val isDateGrouping = currentGrouping and GROUP_BY_LAST_MODIFIED_DAILY != 0 ||
+            currentGrouping and GROUP_BY_LAST_MODIFIED_MONTHLY != 0 ||
+            currentGrouping and GROUP_BY_DATE_TAKEN_DAILY != 0 ||
+            currentGrouping and GROUP_BY_DATE_TAKEN_MONTHLY != 0
 
         val sortDescending = currentGrouping and GROUP_DESCENDING != 0
-        val sorted = if (currentGrouping and GROUP_BY_LAST_MODIFIED_DAILY != 0 || currentGrouping and GROUP_BY_LAST_MODIFIED_MONTHLY != 0 ||
-            currentGrouping and GROUP_BY_DATE_TAKEN_DAILY != 0 || currentGrouping and GROUP_BY_DATE_TAKEN_MONTHLY != 0
-        ) {
-            mediumGroups.toSortedMap(if (sortDescending) compareByDescending {
-                it.toLongOrNull() ?: 0L
-            } else {
-                compareBy { it.toLongOrNull() ?: 0L }
-            })
+        val dateFormatPattern = context.config.dateFormat
+        val bucketer = FastDateBucketer()
+
+        if (isDateGrouping) {
+            groupByDate(media, currentGrouping, sortDescending, dateFormatPattern, bucketer, thumbnailItems)
         } else {
-            mediumGroups.toSortedMap(if (sortDescending) compareByDescending { it } else compareBy { it })
+            groupByString(media, currentGrouping, sortDescending, thumbnailItems)
         }
-
-        mediumGroups.clear()
-        for ((key, value) in sorted) {
-            mediumGroups[key] = value
-        }
-
-        val today = formatDate(System.currentTimeMillis().toString(), true)
-        val yesterday = formatDate((System.currentTimeMillis() - DAY_SECONDS * 1000).toString(), true)
-        for ((key, value) in mediumGroups) {
-            var currentGridPosition = 0
-            val sectionKey = getFormattedKey(key, currentGrouping, today, yesterday, value.size)
-            thumbnailItems.add(ThumbnailSection(sectionKey))
-
-            value.forEach {
-                it.gridPosition = currentGridPosition++
-            }
-
-            thumbnailItems.addAll(value)
-        }
-
         return thumbnailItems
     }
 
-    private fun getFormattedKey(key: String, grouping: Int, today: String, yesterday: String, count: Int): String {
-        var result = when {
-            grouping and GROUP_BY_LAST_MODIFIED_DAILY != 0 || grouping and GROUP_BY_DATE_TAKEN_DAILY != 0 -> getFinalDate(
-                formatDate(key, true),
-                today,
-                yesterday
-            )
+    private fun groupByDate(
+        media: ArrayList<Medium>,
+        grouping: Int,
+        sortDescending: Boolean,
+        dateFormatPattern: String,
+        bucketer: FastDateBucketer,
+        out: ArrayList<ThumbnailItem>
+    ) {
+        val isModified = grouping and GROUP_BY_LAST_MODIFIED_DAILY != 0 ||
+            grouping and GROUP_BY_LAST_MODIFIED_MONTHLY != 0
+        val isDaily = grouping and GROUP_BY_LAST_MODIFIED_DAILY != 0 ||
+            grouping and GROUP_BY_DATE_TAKEN_DAILY != 0
 
-            grouping and GROUP_BY_LAST_MODIFIED_MONTHLY != 0 || grouping and GROUP_BY_DATE_TAKEN_MONTHLY != 0 -> formatDate(key, false)
-            grouping and GROUP_BY_FILE_TYPE != 0 -> getFileTypeString(key)
-            grouping and GROUP_BY_EXTENSION != 0 -> key.uppercase(Locale.getDefault())
-            grouping and GROUP_BY_FOLDER != 0 -> context.humanizePath(key)
-            else -> key
+        val groups = HashMap<Long, ArrayList<Medium>>()
+        for (medium in media) {
+            val ts = if (isModified) medium.modified else medium.taken
+            val key = if (isDaily) bucketer.getDayStartMs(ts) else bucketer.getMonthStartMs(ts)
+            groups.getOrPut(key) { ArrayList() }.add(medium)
         }
 
-        if (result.isEmpty()) {
-            result = context.getString(org.fossify.commons.R.string.unknown)
+        val sortedKeys = groups.keys.toLongArray()
+        sortedKeys.sort()
+        if (sortDescending) {
+            sortedKeys.reverse()
         }
 
-        return if (grouping and GROUP_SHOW_FILE_COUNT != 0) {
-            "$result ($count)"
-        } else {
-            result
+        val nowMs = System.currentTimeMillis()
+        val today = bucketer.formatDay(nowMs, dateFormatPattern)
+        val yesterday = bucketer.formatDay(nowMs - DAY_SECONDS * 1000L, dateFormatPattern)
+        val showCount = grouping and GROUP_SHOW_FILE_COUNT != 0
+
+        for (key in sortedKeys) {
+            val value = groups[key] ?: continue
+            var title = if (isDaily) {
+                getFinalDate(bucketer.formatDay(key, dateFormatPattern), today, yesterday)
+            } else {
+                bucketer.formatMonth(key)
+            }
+            if (title.isEmpty()) {
+                title = context.getString(org.fossify.commons.R.string.unknown)
+            }
+            if (showCount) {
+                title = "$title (${value.size})"
+            }
+            out.add(ThumbnailSection(title))
+            for (pos in value.indices) {
+                value[pos].gridPosition = pos
+            }
+            out.addAll(value)
+        }
+    }
+
+    private fun groupByString(
+        media: ArrayList<Medium>,
+        grouping: Int,
+        sortDescending: Boolean,
+        out: ArrayList<ThumbnailItem>
+    ) {
+        val groups = LinkedHashMap<String, ArrayList<Medium>>()
+        for (medium in media) {
+            val key = medium.getGroupingKey(grouping)
+            groups.getOrPut(key) { ArrayList() }.add(medium)
+        }
+
+        val comparator = if (sortDescending) compareByDescending<String> { it } else compareBy { it }
+        val sorted = groups.toSortedMap(comparator)
+        val showCount = grouping and GROUP_SHOW_FILE_COUNT != 0
+
+        for ((key, value) in sorted) {
+            var title = when {
+                grouping and GROUP_BY_FILE_TYPE != 0 -> getFileTypeString(key)
+                grouping and GROUP_BY_EXTENSION != 0 -> key.uppercase(Locale.getDefault())
+                grouping and GROUP_BY_FOLDER != 0 -> context.humanizePath(key)
+                else -> key
+            }
+            if (title.isEmpty()) {
+                title = context.getString(org.fossify.commons.R.string.unknown)
+            }
+            if (showCount) {
+                title = "$title (${value.size})"
+            }
+            out.add(ThumbnailSection(title))
+            for (pos in value.indices) {
+                value[pos].gridPosition = pos
+            }
+            out.addAll(value)
         }
     }
 
@@ -887,17 +898,6 @@ class MediaFetcher(val context: Context) {
             today -> context.getString(org.fossify.commons.R.string.today)
             yesterday -> context.getString(org.fossify.commons.R.string.yesterday)
             else -> date
-        }
-    }
-
-    private fun formatDate(timestamp: String, showDay: Boolean): String {
-        return if (timestamp.areDigitsOnly()) {
-            val cal = Calendar.getInstance(Locale.ENGLISH)
-            cal.timeInMillis = timestamp.toLong()
-            val format = if (showDay) context.config.dateFormat else "MMMM yyyy"
-            DateFormat.format(format, cal).toString()
-        } else {
-            ""
         }
     }
 

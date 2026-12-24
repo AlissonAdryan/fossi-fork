@@ -21,6 +21,8 @@ interface DirectoryItemBinding {
     val dirLocation: ImageView
     val dirDragHandle: ImageView
     val dirDragHandleWrapper: ViewGroup?
+    var appliedTextColor: Int
+    var appliedPrimaryColor: Int
 }
 
 class ListDirectoryItemBinding(val binding: DirectoryItemListBinding) : DirectoryItemBinding {
@@ -36,6 +38,8 @@ class ListDirectoryItemBinding(val binding: DirectoryItemListBinding) : Director
     override val dirLocation: ImageView = binding.dirLocation
     override val dirDragHandle: ImageView = binding.dirDragHandle
     override val dirDragHandleWrapper: ViewGroup? = null
+    override var appliedTextColor: Int = 0
+    override var appliedPrimaryColor: Int = 0
 }
 
 fun DirectoryItemListBinding.toItemBinding() = ListDirectoryItemBinding(this)
@@ -53,6 +57,8 @@ class GridDirectoryItemSquareBinding(val binding: DirectoryItemGridSquareBinding
     override val dirLocation: ImageView = binding.dirLocation
     override val dirDragHandle: ImageView = binding.dirDragHandle
     override val dirDragHandleWrapper: ViewGroup = binding.dirDragHandleWrapper
+    override var appliedTextColor: Int = 0
+    override var appliedPrimaryColor: Int = 0
 }
 
 fun DirectoryItemGridSquareBinding.toItemBinding() = GridDirectoryItemSquareBinding(this)
@@ -70,6 +76,8 @@ class GridDirectoryItemRoundedCornersBinding(val binding: DirectoryItemGridRound
     override val dirLocation: ImageView = binding.dirLocation
     override val dirDragHandle: ImageView = binding.dirDragHandle
     override val dirDragHandleWrapper: ViewGroup = binding.dirDragHandleWrapper
+    override var appliedTextColor: Int = 0
+    override var appliedPrimaryColor: Int = 0
 }
 
 fun DirectoryItemGridRoundedCornersBinding.toItemBinding() = GridDirectoryItemRoundedCornersBinding(this)

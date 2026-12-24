@@ -29,8 +29,9 @@ import android.view.animation.DecelerateInterpolator
 import android.widget.Toast
 import androidx.core.graphics.drawable.toDrawable
 import androidx.exifinterface.media.ExifInterface
+import androidx.lifecycle.lifecycleScope
 import androidx.print.PrintHelper
-import androidx.viewpager.widget.ViewPager
+import androidx.viewpager2.widget.ViewPager2
 import com.bumptech.glide.Glide
 import com.bumptech.glide.load.DataSource
 import com.bumptech.glide.load.engine.DiskCacheStrategy
@@ -39,6 +40,10 @@ import com.bumptech.glide.request.RequestListener
 import com.bumptech.glide.request.RequestOptions
 import com.bumptech.glide.request.target.Target
 import com.google.android.material.appbar.AppBarLayout
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.fossify.commons.dialogs.PropertiesDialog
 import org.fossify.commons.dialogs.RenameItemDialog
 import org.fossify.commons.extensions.applyColorFilter
@@ -68,6 +73,7 @@ import org.fossify.commons.extensions.isAStorageRootFolder
 import org.fossify.commons.extensions.isExternalStorageManager
 import org.fossify.commons.extensions.isGif
 import org.fossify.commons.extensions.isMediaFile
+import org.fossify.commons.extensions.isPathOnOTG
 import org.fossify.commons.extensions.isPortrait
 import org.fossify.commons.extensions.isRawFast
 import org.fossify.commons.extensions.isSvg
@@ -96,6 +102,7 @@ import org.fossify.gallery.BuildConfig
 import org.fossify.gallery.R
 import org.fossify.gallery.adapters.MyPagerAdapter
 import org.fossify.gallery.asynctasks.GetMediaAsynctask
+import org.fossify.gallery.databases.GalleryDatabase
 import org.fossify.gallery.databinding.ActivityMediumBinding
 import org.fossify.gallery.dialogs.DeleteWithRememberDialog
 import org.fossify.gallery.dialogs.SaveAsDialog
@@ -114,6 +121,7 @@ import org.fossify.gallery.extensions.mediaDB
 import org.fossify.gallery.extensions.movePathsInRecycleBin
 import org.fossify.gallery.extensions.openEditor
 import org.fossify.gallery.extensions.openPath
+import org.fossify.gallery.extensions.resolveBlockedParentPaths
 import org.fossify.gallery.extensions.restoreRecycleBinPath
 import org.fossify.gallery.extensions.saveRotatedImageToFile
 import org.fossify.gallery.extensions.setAs
@@ -145,19 +153,28 @@ import org.fossify.gallery.helpers.BOTTOM_ACTION_SLIDESHOW
 import org.fossify.gallery.helpers.BOTTOM_ACTION_TOGGLE_FAVORITE
 import org.fossify.gallery.helpers.BOTTOM_ACTION_TOGGLE_VISIBILITY
 import org.fossify.gallery.helpers.ColorModeHelper
+import org.fossify.gallery.helpers.DIRECTORY
 import org.fossify.gallery.helpers.DefaultPageTransformer
 import org.fossify.gallery.helpers.FadePageTransformer
 import org.fossify.gallery.helpers.GO_TO_NEXT_ITEM
 import org.fossify.gallery.helpers.GO_TO_PREV_ITEM
+import org.fossify.gallery.helpers.GROUP_BY_EXTENSION
+import org.fossify.gallery.helpers.GROUP_BY_NONE
+import org.fossify.gallery.helpers.GalleryDispatchers
 import org.fossify.gallery.helpers.HIDE_SYSTEM_UI_DELAY
 import org.fossify.gallery.helpers.IS_VIEW_INTENT
 import org.fossify.gallery.helpers.MAX_PRINT_SIDE_SIZE
+import org.fossify.gallery.helpers.MediaPagingQueryBuilder
+import org.fossify.gallery.helpers.MediaQuerySpec
+import org.fossify.gallery.helpers.MediaSearchQueryBuilder
 import org.fossify.gallery.helpers.PATH
 import org.fossify.gallery.helpers.PORTRAIT_PATH
+import org.fossify.gallery.helpers.RANDOM_SEED
 import org.fossify.gallery.helpers.RECYCLE_BIN
 import org.fossify.gallery.helpers.ROTATE_BY_ASPECT_RATIO
 import org.fossify.gallery.helpers.ROTATE_BY_DEVICE_ROTATION
 import org.fossify.gallery.helpers.ROTATE_BY_SYSTEM_SETTING
+import org.fossify.gallery.helpers.SEARCH_QUERY
 import org.fossify.gallery.helpers.SHOW_ALL
 import org.fossify.gallery.helpers.SHOW_FAVORITES
 import org.fossify.gallery.helpers.SHOW_NEXT_ITEM
@@ -171,32 +188,78 @@ import org.fossify.gallery.helpers.SLIDESHOW_DEFAULT_INTERVAL
 import org.fossify.gallery.helpers.SLIDESHOW_FADE_DURATION
 import org.fossify.gallery.helpers.SLIDESHOW_SLIDE_DURATION
 import org.fossify.gallery.helpers.SLIDESHOW_START_ON_ENTER
+import org.fossify.gallery.helpers.SqlQuerySpec
 import org.fossify.gallery.helpers.TYPE_GIFS
 import org.fossify.gallery.helpers.TYPE_IMAGES
 import org.fossify.gallery.helpers.TYPE_PORTRAITS
 import org.fossify.gallery.helpers.TYPE_RAWS
 import org.fossify.gallery.helpers.TYPE_SVGS
 import org.fossify.gallery.helpers.TYPE_VIDEOS
+import org.fossify.gallery.helpers.VIEWPAGER_RECENTER_MARGIN
+import org.fossify.gallery.helpers.VIEWPAGER_WINDOW_HALF
+import org.fossify.gallery.helpers.VIEWPAGER_WINDOW_SIZE
 import org.fossify.gallery.helpers.getPermissionToRequest
 import org.fossify.gallery.models.Medium
 import org.fossify.gallery.models.ThumbnailItem
 import java.io.File
 import kotlin.math.min
 
-@Suppress("UNCHECKED_CAST")
-class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, ViewPagerFragment.FragmentListener {
+@Suppress("UNCHECKED_CAST", "LargeClass", "TooManyFunctions")
+class ViewPagerActivity : BaseViewerActivity(), ViewPagerFragment.FragmentListener {
     companion object {
         private const val REQUEST_VIEW_VIDEO = 1
         private const val SAVED_PATH = "current_path"
+
+        fun findMediaPosition(
+            items: List<Medium>,
+            targetPath: String,
+            portraitFileNames: Set<String>
+        ): Int {
+            for ((i, medium) in items.withIndex()) {
+                val matched = if (portraitFileNames.isNotEmpty()) {
+                    portraitFileNames.contains(medium.name)
+                } else {
+                    medium.path.equals(targetPath, ignoreCase = true)
+                }
+                if (matched) {
+                    return i
+                }
+            }
+            return 0
+        }
     }
 
     private var mPath = ""
     private var mDirectory = ""
+    private var mSearchQuery = ""
+    private var mRandomSeed = 0L
+    private var mWindowOffset = 0
+    private var mTotalMediaCount = 0
+    private var mWindowedPaging = false
+    @Volatile
+    private var mIsLoadingWindow = false
     private var mIsFullScreen = false
     private var mPos = -1
     private var mShowAll = false
     private var mIsSlideshowActive = false
     private var mPrevHashcode = 0
+    private var mPagerAdapter: MyPagerAdapter? = null
+    private var mSuppressPageCallback = false
+    private var mOrientationJob: Job? = null
+    private var mPortraitFileNames: Set<String>? = null
+    private var mIsPageCallbackRegistered = false
+
+    private val pageChangeCallback = object : ViewPager2.OnPageChangeCallback() {
+        override fun onPageSelected(position: Int) {
+            if (!mSuppressPageCallback) {
+                handlePageSelected(position)
+            }
+        }
+
+        override fun onPageScrollStateChanged(state: Int) {
+            handlePageScrollStateChanged(state)
+        }
+    }
 
     private var mSlideshowHandler = Handler()
     private var mSlideshowInterval = SLIDESHOW_DEFAULT_INTERVAL
@@ -231,7 +294,6 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
         refreshMenuItems()
 
         window.decorView.setBackgroundColor(getProperBackgroundColor())
-        (MediaActivity.mMedia.clone() as ArrayList<ThumbnailItem>).filterIsInstanceTo(mMediaFiles, Medium::class.java)
 
         requestMediaPermissions {
             initViewPager(
@@ -264,6 +326,12 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
     }
 
     override fun onDestroy() {
+        mOrientationJob?.cancel()
+        mOrientationJob = null
+        if (mIsPageCallbackRegistered) {
+            binding.viewPager.unregisterOnPageChangeCallback(pageChangeCallback)
+            mIsPageCallbackRegistered = false
+        }
         super.onDestroy()
         ColorModeHelper.resetColorMode(this)
 
@@ -413,21 +481,30 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
         outState.putString(SAVED_PATH, getCurrentPath())
     }
 
-    private fun initViewPager(savedPath: String) {
+    private fun readViewPagerIntentExtras(savedPath: String): Boolean {
         val uri = intent.data
         if (uri != null) {
             mPath = savedPath.ifEmpty { getDataColumn(uri).orEmpty() }
-        } else {
-            try {
-                mPath = savedPath.ifEmpty { intent.getStringExtra(PATH).orEmpty() }
+            return true
+        }
+        return try {
+            mPath = savedPath.ifEmpty { intent.getStringExtra(PATH).orEmpty() }
+            mSearchQuery = intent.getStringExtra(SEARCH_QUERY).orEmpty()
+            val seedExtra = intent.getLongExtra(RANDOM_SEED, 0L)
+            mRandomSeed = if (seedExtra != 0L) seedExtra else System.nanoTime()
+            val requestedShowAll = intent.getBooleanExtra(SHOW_ALL, config.showAll)
+            mShowAll = requestedShowAll && mPath.isNotEmpty() && !mPath.startsWith(recycleBinPath)
+            true
+        } catch (e: Exception) {
+            showErrorToast(e)
+            false
+        }
+    }
 
-                // make sure "Open Recycle Bin" works well with "Show all folders content"
-                mShowAll = config.showAll && (mPath.isNotEmpty() && !mPath.startsWith(recycleBinPath))
-            } catch (e: Exception) {
-                showErrorToast(e)
-                finish()
-                return
-            }
+    private fun initViewPager(savedPath: String) {
+        if (!readViewPagerIntentExtras(savedPath)) {
+            finish()
+            return
         }
 
         if (savedPath.isEmpty() && intent.extras?.containsKey(REAL_FILE_PATH) == true) {
@@ -472,36 +549,38 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
     }
 
     private fun initContinue() {
-        if (intent.extras?.containsKey(IS_VIEW_INTENT) == true) {
-            if (isShowHiddenFlagNeeded()) {
-                if (!config.isHiddenPasswordProtectionOn) {
-                    config.temporarilyShowHidden = true
-                }
-            }
-
+        val isViewIntent = intent.extras?.containsKey(IS_VIEW_INTENT) == true
+        if (isViewIntent) {
             config.isThirdPartyIntent = true
         }
 
         val isShowingFavorites = intent.getBooleanExtra(SHOW_FAVORITES, false)
         val isShowingRecycleBin = intent.getBooleanExtra(SHOW_RECYCLE_BIN, false)
+        val extraDir = intent.getStringExtra(DIRECTORY).orEmpty()
         mDirectory = when {
             isShowingFavorites -> FAVORITES
             isShowingRecycleBin -> RECYCLE_BIN
+            extraDir.isNotEmpty() -> extraDir
             else -> mPath.getParentPath()
         }
+        if (mDirectory == FAVORITES || mDirectory == RECYCLE_BIN) {
+            mShowAll = false
+        }
         binding.mediumViewerToolbar.title = mPath.getFilenameFromPath()
+        binding.viewPager.offscreenPageLimit = ViewPager2.OFFSCREEN_PAGE_LIMIT_DEFAULT
+        if (!mIsPageCallbackRegistered) {
+            binding.viewPager.registerOnPageChangeCallback(pageChangeCallback)
+            mIsPageCallbackRegistered = true
+        }
 
         binding.viewPager.onGlobalLayout {
-            if (!isDestroyed) {
-                if (mMediaFiles.isNotEmpty()) {
-                    gotMedia(mMediaFiles as ArrayList<ThumbnailItem>, refetchViewPagerPosition = true)
-                    checkSlideshowOnEnter()
-                }
+            if (!isDestroyed && mMediaFiles.isNotEmpty()) {
+                checkSlideshowOnEnter()
             }
         }
 
-        // show the selected image asap, while loading the rest in the background to allow swiping between them. Might be needed at third party intents
-        if (mMediaFiles.isEmpty() && mPath.isNotEmpty() && mDirectory != FAVORITES) {
+        // Show the selected item asap on the persistent adapter while Room loads the window.
+        if (mMediaFiles.isEmpty() && mPath.isNotEmpty()) {
             val filename = mPath.getFilenameFromPath()
             val folder = mPath.getParentPath()
             val type = getTypeFromPath(mPath)
@@ -510,8 +589,22 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
             gotMedia(mMediaFiles as ArrayList<ThumbnailItem>, refetchViewPagerPosition = true)
         }
 
-        refreshViewPager(true)
-        binding.viewPager.offscreenPageLimit = 2
+        if (isViewIntent && !config.isHiddenPasswordProtectionOn) {
+            lifecycleScope.launch(GalleryDispatchers.ioMediaStore) {
+                val needsHidden = isShowHiddenFlagNeeded()
+                withContext(Dispatchers.Main) {
+                    if (isDestroyed) {
+                        return@withContext
+                    }
+                    if (needsHidden) {
+                        config.temporarilyShowHidden = true
+                    }
+                    refreshViewPager(true)
+                }
+            }
+        } else {
+            refreshViewPager(true)
+        }
 
         if (config.blackBackground) {
             binding.fragmentHolder.background = Color.BLACK.toDrawable()
@@ -578,18 +671,22 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
     }
 
     private fun updatePagerItems(media: MutableList<Medium>) {
-        val pagerAdapter = MyPagerAdapter(this, supportFragmentManager, media)
-        if (!isDestroyed) {
-            pagerAdapter.shouldInitFragment = mPos < 5
-            binding.viewPager.apply {
-                // must remove the listener before changing adapter, otherwise it might cause `mPos` to be set to 0
-                removeOnPageChangeListener(this@ViewPagerActivity)
-                adapter = pagerAdapter
-                pagerAdapter.shouldInitFragment = true
-                addOnPageChangeListener(this@ViewPagerActivity)
-                currentItem = mPos
-            }
+        if (isDestroyed) {
+            return
         }
+        val adapter = mPagerAdapter
+        if (adapter == null) {
+            val created = MyPagerAdapter(this, media)
+            mPagerAdapter = created
+            binding.viewPager.adapter = created
+        } else {
+            adapter.submitMedia(media)
+        }
+        val targetPos = if (media.isEmpty()) 0 else mPos.coerceIn(0, media.lastIndex)
+        mPos = targetPos
+        mSuppressPageCallback = true
+        binding.viewPager.setCurrentItem(targetPos, false)
+        mSuppressPageCallback = false
     }
 
     private fun checkSlideshowOnEnter() {
@@ -609,7 +706,7 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
             binding.viewPager.onGlobalLayout {
                 if (!isDestroyed) {
                     if (config.slideshowAnimation == SLIDESHOW_ANIMATION_FADE) {
-                        binding.viewPager.setPageTransformer(false, FadePageTransformer())
+                        binding.viewPager.setPageTransformer(FadePageTransformer())
                     }
 
                     hideSystemUI()
@@ -629,9 +726,10 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
     }
 
     private fun goToNextMedium(forward: Boolean) {
+        val itemCount = binding.viewPager.adapter?.itemCount ?: 0
         val oldPosition = binding.viewPager.currentItem
         val newPosition = if (forward) oldPosition + 1 else oldPosition - 1
-        if (newPosition == -1 || newPosition > binding.viewPager.adapter!!.count - 1) {
+        if (newPosition < 0 || newPosition > itemCount - 1) {
             slideshowEnded(forward)
         } else {
             binding.viewPager.setCurrentItem(newPosition, false)
@@ -646,7 +744,7 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
                 if (binding.viewPager.isFakeDragging) {
                     try {
                         binding.viewPager.endFakeDrag()
-                    } catch (ignored: Exception) {
+                    } catch (_: Exception) {
                         stopSlideshow()
                     }
 
@@ -675,13 +773,13 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
         animator.addUpdateListener(object : ValueAnimator.AnimatorUpdateListener {
             var oldDragPosition = 0
             override fun onAnimationUpdate(animation: ValueAnimator) {
-                if (binding.viewPager.isFakeDragging == true) {
+                if (binding.viewPager.isFakeDragging) {
                     val dragPosition = animation.animatedValue as Int
                     val dragOffset = dragPosition - oldDragPosition
                     oldDragPosition = dragPosition
                     try {
                         binding.viewPager.fakeDragBy(dragOffset * (if (forward) -1f else 1f))
-                    } catch (e: Exception) {
+                    } catch (_: Exception) {
                         stopSlideshow()
                     }
                 }
@@ -693,11 +791,12 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
     }
 
     private fun slideshowEnded(forward: Boolean) {
-        if (config.loopSlideshow) {
+        val itemCount = binding.viewPager.adapter?.itemCount ?: 0
+        if (config.loopSlideshow && itemCount > 0) {
             if (forward) {
                 binding.viewPager.setCurrentItem(0, false)
             } else {
-                binding.viewPager.setCurrentItem(binding.viewPager.adapter!!.count - 1, false)
+                binding.viewPager.setCurrentItem(itemCount - 1, false)
             }
         } else {
             stopSlideshow()
@@ -707,7 +806,7 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
 
     private fun stopSlideshow() {
         if (mIsSlideshowActive) {
-            binding.viewPager.setPageTransformer(false, DefaultPageTransformer())
+            binding.viewPager.setPageTransformer(DefaultPageTransformer())
             mIsSlideshowActive = false
             showSystemUI()
             mSlideshowHandler.removeCallbacksAndMessages(null)
@@ -723,14 +822,15 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
     private fun scheduleSwipe() {
         mSlideshowHandler.removeCallbacksAndMessages(null)
         if (mIsSlideshowActive) {
-            if (getCurrentMedium()!!.isImage() || getCurrentMedium()!!.isGIF() || getCurrentMedium()!!.isPortrait()) {
+            val current = getCurrentMedium() ?: return
+            if (current.isImage() || current.isGIF() || current.isPortrait()) {
                 mSlideshowHandler.postDelayed({
                     if (mIsSlideshowActive && !isDestroyed) {
                         swipeToNextMedium()
                     }
                 }, mSlideshowInterval * 1000L)
             } else {
-                (getCurrentFragment() as? VideoFragment)!!.playVideo()
+                (getCurrentFragment() as? VideoFragment)?.playVideo()
             }
         }
     }
@@ -804,16 +904,25 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
         toggleFileVisibility(getCurrentPath(), hide) {
             val newFileName = it.getFilenameFromPath()
             binding.mediumViewerToolbar.title = newFileName
-
-            getCurrentMedium()!!.apply {
-                name = newFileName
-                path = it
-                getCurrentMedia()[mPos] = this
-            }
-
+            replaceCurrentMediumPath(it)
             refreshMenuItems()
             callback?.invoke()
         }
+    }
+
+    private fun replaceCurrentMediumPath(newPath: String) {
+        val mediaList = getCurrentMedia()
+        if (mPos !in mediaList.indices) {
+            return
+        }
+        val updated = mediaList[mPos].copy(path = newPath, name = newPath.getFilenameFromPath())
+        mediaList[mPos] = updated
+        mPath = newPath
+        mPrevHashcode = mediaList.hashCode()
+        mPagerAdapter?.submitMedia(mediaList.toList())
+        mSuppressPageCallback = true
+        binding.viewPager.setCurrentItem(mPos, false)
+        mSuppressPageCallback = false
     }
 
     private fun rotateImage(degrees: Int) {
@@ -926,7 +1035,7 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
         return false
     }
 
-    private fun getCurrentFragment() = (binding.viewPager.adapter as? MyPagerAdapter)?.getCurrentFragment(binding.viewPager.currentItem)
+    private fun getCurrentFragment() = mPagerAdapter?.getCurrentFragment(binding.viewPager.currentItem)
 
     private fun showProperties() {
         if (getCurrentMedium() != null) {
@@ -1205,6 +1314,19 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
         }
     }
 
+    private fun applyMediaAfterDeletion(media: ArrayList<Medium>) {
+        if (media.isEmpty()) {
+            return
+        }
+        runOnUiThread {
+            mPos = mPos.coerceIn(0, media.lastIndex)
+            refreshUI(media, false)
+            if (media.size == 1) {
+                handlePageSelected(0)
+            }
+        }
+    }
+
     private fun deleteConfirmed(skipRecycleBin: Boolean) {
         val currentMedium = getCurrentMedium()
         val path = currentMedium?.path ?: return
@@ -1213,26 +1335,18 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
         }
 
         val fileDirItem = currentMedium.toFileDirItem()
-        if (config.useRecycleBin && !skipRecycleBin && !getCurrentMedium()!!.getIsInRecycleBin()) {
+        if (config.useRecycleBin && !skipRecycleBin && !currentMedium.getIsInRecycleBin()) {
             checkManageMediaOrHandleSAFDialogSdk30(fileDirItem.path) {
                 if (!it) {
                     return@checkManageMediaOrHandleSAFDialogSdk30
                 }
 
                 mIgnoredPaths.add(fileDirItem.path)
-                val media = mMediaFiles.filter { !mIgnoredPaths.contains(it.path) } as ArrayList<Medium>
-                if (media.isNotEmpty()) {
-                    runOnUiThread {
-                        refreshUI(media, false)
-                    }
-                }
+                val media = mMediaFiles.filter { item -> !mIgnoredPaths.contains(item.path) } as ArrayList<Medium>
+                applyMediaAfterDeletion(media)
 
-                if (media.size == 1) {
-                    onPageSelected(0)
-                }
-
-                movePathsInRecycleBin(arrayListOf(path)) {
-                    if (it) {
+                movePathsInRecycleBin(arrayListOf(path)) { moved ->
+                    if (moved) {
                         tryDeleteFileDirItem(fileDirItem, false, false) {
                             mIgnoredPaths.remove(fileDirItem.path)
                             if (media.isEmpty()) {
@@ -1257,16 +1371,8 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
             }
 
             mIgnoredPaths.add(fileDirItem.path)
-            val media = mMediaFiles.filter { !mIgnoredPaths.contains(it.path) } as ArrayList<Medium>
-            if (media.isNotEmpty()) {
-                runOnUiThread {
-                    refreshUI(media, false)
-                }
-            }
-
-            if (media.size == 1) {
-                onPageSelected(0)
-            }
+            val media = mMediaFiles.filter { item -> !mIgnoredPaths.contains(item.path) } as ArrayList<Medium>
+            applyMediaAfterDeletion(media)
 
             tryDeleteFileDirItem(fileDirItem, false, true) {
                 mIgnoredPaths.remove(fileDirItem.path)
@@ -1304,10 +1410,7 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
         }
 
         RenameItemDialog(this, oldPath) {
-            getCurrentMedia().getOrNull(mPos)?.apply {
-                path = it
-                name = it.getFilenameFromPath()
-            }
+            replaceCurrentMediumPath(it)
 
             ensureBackgroundThread {
                 updateDBMediaPath(oldPath, it)
@@ -1316,12 +1419,238 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
         }
     }
 
+    private data class WindowLoadResult(
+        val media: ArrayList<Medium>,
+        val offset: Int,
+        val totalCount: Int,
+        val windowed: Boolean
+    )
+
     private fun refreshViewPager(refetchPosition: Boolean = false) {
-        val isRandomSorting = config.getFolderSorting(mDirectory) and SORT_BY_RANDOM != 0
-        if (!isRandomSorting || isExternalIntent()) {
-            GetMediaAsynctask(applicationContext, mDirectory, isPickImage = false, isPickVideo = false, showAll = mShowAll) {
-                gotMedia(it, refetchViewPagerPosition = refetchPosition)
-            }.execute()
+        mIsLoadingWindow = true
+        lifecycleScope.launch(GalleryDispatchers.ioMediaStore) {
+            try {
+                val roomResult = loadWindowedFromRoom()
+                withContext(Dispatchers.Main) {
+                    if (isDestroyed) {
+                        return@withContext
+                    }
+                    if (roomResult != null) {
+                        mWindowOffset = roomResult.offset
+                        mTotalMediaCount = roomResult.totalCount
+                        mWindowedPaging = roomResult.windowed
+                        gotMedia(
+                            roomResult.media as ArrayList<ThumbnailItem>,
+                            refetchViewPagerPosition = refetchPosition
+                        )
+                    } else {
+                        maybeLaunchLegacyFallback(refetchPosition)
+                    }
+                }
+            } finally {
+                mIsLoadingWindow = false
+            }
+        }
+    }
+
+    private fun maybeLaunchLegacyFallback(refetchPosition: Boolean) {
+        val pathToUse = if (mShowAll) SHOW_ALL else mDirectory
+        val isRandomSorting = config.getFolderSorting(pathToUse) and SORT_BY_RANDOM != 0
+        if (isRandomSorting && mMediaFiles.size > 1 && !isExternalIntent()) {
+            return
+        }
+        mWindowOffset = 0
+        mWindowedPaging = false
+        GetMediaAsynctask(
+            applicationContext,
+            mDirectory,
+            isPickImage = false,
+            isPickVideo = false,
+            showAll = mShowAll
+        ) {
+            gotMedia(it, refetchViewPagerPosition = refetchPosition)
+        }.execute()
+    }
+
+    private fun loadWindowedFromRoom(): WindowLoadResult? {
+        val portraitPath = getPortraitPath()
+        if (portraitPath.isNotEmpty() && mPortraitFileNames == null) {
+            mPortraitFileNames = File(portraitPath).parentFile?.list()?.toHashSet().orEmpty()
+        }
+        if (isPathOnOTG(mDirectory)) {
+            return null
+        }
+        val pathToUse = if (mShowAll) SHOW_ALL else mDirectory
+        val sorting = config.getFolderSorting(pathToUse)
+        val effectiveGrouping = MediaPagingQueryBuilder.resolveEffectiveGrouping(
+            config.getFolderGrouping(pathToUse),
+            config.scrollHorizontally
+        )
+        if (effectiveGrouping and GROUP_BY_EXTENSION != 0) {
+            return null
+        }
+        val sqlSpec = buildViewerQuerySpec(sorting, effectiveGrouping)
+        val totalCount = safeCountMedia(sqlSpec)
+        if (totalCount <= 0) {
+            return null
+        }
+        val isRecycleBin = mDirectory == RECYCLE_BIN
+        return loadRoomWindowForCount(sqlSpec, totalCount, isRecycleBin)
+    }
+
+    private fun loadRoomWindowForCount(
+        sqlSpec: SqlQuerySpec,
+        totalCount: Int,
+        isRecycleBin: Boolean
+    ): WindowLoadResult? {
+        val hasPortraitFallback = getPortraitPath().isNotEmpty()
+        val windowRange = resolveWindowRange(sqlSpec, totalCount, isRecycleBin, hasPortraitFallback)
+            ?: return null
+        val (offset, windowed) = windowRange
+        val querySpec = if (windowed) {
+            MediaPagingQueryBuilder.buildWindowedSql(sqlSpec, VIEWPAGER_WINDOW_SIZE, offset)
+        } else {
+            sqlSpec
+        }
+        val rawLoaded = try {
+            mediaDB.getMediaRaw(querySpec.toSupportQuery())
+        } catch (_: Exception) {
+            return null
+        }
+        val loaded = remapLoadedMedia(rawLoaded, isRecycleBin)
+        val foundTarget = hasPortraitFallback || loaded.any { it.path.equals(mPath, ignoreCase = true) }
+        return if (foundTarget) WindowLoadResult(loaded, offset, totalCount, windowed) else null
+    }
+
+    private fun resolveWindowRange(
+        sqlSpec: SqlQuerySpec,
+        totalCount: Int,
+        isRecycleBin: Boolean,
+        hasPortraitFallback: Boolean
+    ): Pair<Int, Boolean>? {
+        if (totalCount <= VIEWPAGER_WINDOW_SIZE) {
+            return 0 to false
+        }
+        val targetIndex = findTargetIndexInCursor(sqlSpec, isRecycleBin)
+        if (targetIndex < 0 && !hasPortraitFallback) {
+            return null
+        }
+        val offset = if (targetIndex >= 0) (targetIndex - VIEWPAGER_WINDOW_HALF).coerceAtLeast(0) else 0
+        return offset to true
+    }
+
+    private fun buildViewerQuerySpec(sorting: Int, effectiveGrouping: Int): SqlQuerySpec {
+        val includeBlocked = mShowAll || (mDirectory == FAVORITES && !config.shouldShowHidden)
+        val blocked = if (includeBlocked) resolveBlockedParentPaths(includeProtected = mShowAll) else emptyList()
+        val spec = MediaQuerySpec(
+            path = mDirectory,
+            showAll = mShowAll,
+            allowedTypeMask = config.filterMedia,
+            showHidden = config.shouldShowHidden,
+            sorting = sorting,
+            grouping = effectiveGrouping,
+            scrollHorizontally = config.scrollHorizontally,
+            blockedParentPaths = blocked,
+            randomSeed = mRandomSeed
+        )
+        if (mSearchQuery.isBlank()) {
+            return MediaPagingQueryBuilder.buildPagedSql(spec)
+        }
+        return resolveViewerSearchQuerySpec(spec, sorting, effectiveGrouping)
+    }
+
+    private fun resolveViewerSearchQuerySpec(
+        spec: MediaQuerySpec,
+        sorting: Int,
+        effectiveGrouping: Int
+    ): SqlQuerySpec {
+        val orderArgs = ArrayList<Any>()
+        val customOrderBy = if (effectiveGrouping and GROUP_BY_NONE == 0) {
+            MediaPagingQueryBuilder.buildOrderByClause(sorting, effectiveGrouping, mRandomSeed, orderArgs)
+        } else {
+            null
+        }
+        val parsed = MediaSearchQueryBuilder.parseQuery(mSearchQuery)
+        val scopedParent = if (!spec.showAll && spec.path != FAVORITES && spec.path != RECYCLE_BIN) {
+            spec.path
+        } else {
+            null
+        }
+        val primary = MediaSearchQueryBuilder.buildPrimarySql(
+            parsed = parsed,
+            parentPath = scopedParent,
+            allowedTypeMask = spec.allowedTypeMask,
+            showHidden = spec.showHidden,
+            limit = null,
+            blockedParentPaths = spec.blockedParentPaths,
+            favoritesOnlyScope = spec.path == FAVORITES,
+            recycleBinOnly = spec.path == RECYCLE_BIN,
+            customOrderBy = customOrderBy,
+            customOrderByArgs = orderArgs
+        )
+        if (safeCountMedia(primary) > 0) {
+            return primary
+        }
+        return MediaSearchQueryBuilder.buildLikeFallbackSql(
+            parsed = parsed,
+            parentPath = scopedParent,
+            allowedTypeMask = spec.allowedTypeMask,
+            showHidden = spec.showHidden,
+            limit = null,
+            blockedParentPaths = spec.blockedParentPaths,
+            favoritesOnlyScope = spec.path == FAVORITES,
+            recycleBinOnly = spec.path == RECYCLE_BIN,
+            customOrderBy = customOrderBy,
+            customOrderByArgs = orderArgs
+        ) ?: primary
+    }
+
+    private fun safeCountMedia(sqlSpec: SqlQuerySpec): Int {
+        return try {
+            mediaDB.countMediaRaw(MediaPagingQueryBuilder.buildCountSql(sqlSpec).toSupportQuery())
+        } catch (_: Exception) {
+            0
+        }
+    }
+
+    private fun findTargetIndexInCursor(sqlSpec: SqlQuerySpec, isRecycleBin: Boolean): Int {
+        val target = mPath
+        val binDir = if (isRecycleBin) recycleBinPath else ""
+        return try {
+            val db = GalleryDatabase.getInstance(applicationContext).openHelper.readableDatabase
+            db.query(MediaPagingQueryBuilder.buildPathOnlySql(sqlSpec).toSupportQuery()).use { cursor ->
+                scanCursorForTarget(cursor, target, binDir, isRecycleBin)
+            }
+        } catch (_: Exception) {
+            -1
+        }
+    }
+
+    private fun scanCursorForTarget(
+        cursor: android.database.Cursor,
+        target: String,
+        binDir: String,
+        isRecycleBin: Boolean
+    ): Int {
+        var idx = 0
+        while (cursor.moveToNext()) {
+            val rawPath = cursor.getString(0).orEmpty()
+            val candidate = if (isRecycleBin) File(binDir, rawPath.removePrefix(RECYCLE_BIN)).toString() else rawPath
+            if (candidate.equals(target, ignoreCase = true)) {
+                return idx
+            }
+            idx++
+        }
+        return -1
+    }
+
+    private fun remapLoadedMedia(rawLoaded: List<Medium>, isRecycleBin: Boolean): ArrayList<Medium> {
+        if (!isRecycleBin) {
+            return ArrayList(rawLoaded)
+        }
+        val binDir = recycleBinPath
+        return rawLoaded.mapTo(ArrayList(rawLoaded.size)) { medium ->
+            medium.copy(path = File(binDir, medium.path.removePrefix(RECYCLE_BIN)).toString())
         }
     }
 
@@ -1349,7 +1678,7 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
         if (refetchViewPagerPosition || mPos == -1) {
             mPos = getPositionInList(media)
             if (mPos == -1) {
-                min(mPos, media.lastIndex)
+                mPos = 0
             }
         }
 
@@ -1362,23 +1691,7 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
     }
 
     private fun getPositionInList(items: MutableList<Medium>): Int {
-        mPos = 0
-        for ((i, medium) in items.withIndex()) {
-            val portraitPath = getPortraitPath()
-            if (portraitPath != "") {
-                val portraitPaths = File(portraitPath).parentFile?.list()
-                if (portraitPaths != null) {
-                    for (path in portraitPaths) {
-                        if (medium.name == path) {
-                            return i
-                        }
-                    }
-                }
-            } else if (medium.path.equals(mPath, true)) {
-                return i
-            }
-        }
-        return mPos
+        return findMediaPosition(items, mPath, mPortraitFileNames.orEmpty())
     }
 
     private fun deleteDirectoryIfEmpty() {
@@ -1397,23 +1710,42 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
 
     @SuppressLint("SourceLockedOrientationActivity")
     private fun checkOrientation() {
-        if (!mIsOrientationLocked && config.screenRotation == ROTATE_BY_ASPECT_RATIO) {
-            var flipSides = false
-            try {
-                val pathToLoad = getCurrentPath()
-                val exif = ExifInterface(pathToLoad)
-                val orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, -1)
-                flipSides = orientation == ExifInterface.ORIENTATION_ROTATE_90 || orientation == ExifInterface.ORIENTATION_ROTATE_270
-            } catch (e: Exception) {
+        if (mIsOrientationLocked || config.screenRotation != ROTATE_BY_ASPECT_RATIO) {
+            return
+        }
+        val pathToLoad = getCurrentPath()
+        if (pathToLoad.isEmpty()) {
+            return
+        }
+        mOrientationJob?.cancel()
+        mOrientationJob = lifecycleScope.launch(GalleryDispatchers.ioMediaStore) {
+            val targetOrientation = computeTargetOrientation(pathToLoad) ?: return@launch
+            withContext(Dispatchers.Main) {
+                val canApply = !isDestroyed && !mIsOrientationLocked &&
+                    config.screenRotation == ROTATE_BY_ASPECT_RATIO &&
+                    getCurrentPath() == pathToLoad
+                if (canApply) {
+                    requestedOrientation = targetOrientation
+                }
             }
-            val resolution = applicationContext.getResolution(getCurrentPath()) ?: return
-            val width = if (flipSides) resolution.y else resolution.x
-            val height = if (flipSides) resolution.x else resolution.y
-            if (width > height) {
-                requestedOrientation = SCREEN_ORIENTATION_LANDSCAPE
-            } else if (width < height) {
-                requestedOrientation = SCREEN_ORIENTATION_PORTRAIT
-            }
+        }
+    }
+
+    private fun computeTargetOrientation(pathToLoad: String): Int? {
+        val flipSides = try {
+            val exif = ExifInterface(pathToLoad)
+            val orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, -1)
+            orientation == ExifInterface.ORIENTATION_ROTATE_90 || orientation == ExifInterface.ORIENTATION_ROTATE_270
+        } catch (_: Exception) {
+            false
+        }
+        val resolution = applicationContext.getResolution(pathToLoad) ?: return null
+        val width = if (flipSides) resolution.y else resolution.x
+        val height = if (flipSides) resolution.x else resolution.y
+        return when {
+            width > height -> SCREEN_ORIENTATION_LANDSCAPE
+            width < height -> SCREEN_ORIENTATION_PORTRAIT
+            else -> null
         }
     }
 
@@ -1435,13 +1767,20 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
     override fun isFullScreen() = mIsFullScreen
 
     override fun goToPrevItem() {
-        binding.viewPager.setCurrentItem(binding.viewPager.currentItem - 1, false)
-        checkOrientation()
+        val current = binding.viewPager.currentItem
+        if (current > 0) {
+            binding.viewPager.setCurrentItem(current - 1, false)
+            checkOrientation()
+        }
     }
 
     override fun goToNextItem() {
-        binding.viewPager.setCurrentItem(binding.viewPager.currentItem + 1, false)
-        checkOrientation()
+        val itemCount = binding.viewPager.adapter?.itemCount ?: 0
+        val current = binding.viewPager.currentItem
+        if (current < itemCount - 1) {
+            binding.viewPager.setCurrentItem(current + 1, false)
+            checkOrientation()
+        }
     }
 
     override fun launchViewVideoIntent(path: String) {
@@ -1460,7 +1799,7 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
 
                 try {
                     startActivityForResult(this, REQUEST_VIEW_VIDEO)
-                } catch (e: ActivityNotFoundException) {
+                } catch (_: ActivityNotFoundException) {
                     if (!tryGenericMimeType(this, mimeType, newUri)) {
                         toast(org.fossify.commons.R.string.no_app_found)
                     }
@@ -1481,22 +1820,21 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
     }
 
     private fun fullscreenToggled() {
-        binding.viewPager.adapter?.let {
-            (it as MyPagerAdapter).toggleFullscreen(mIsFullScreen)
-            val newAlpha = if (mIsFullScreen) 0f else 1f
-            binding.topShadow.animate().alpha(newAlpha).start()
-            binding.bottomActions.root.animate().alpha(newAlpha).withStartAction {
-                binding.bottomActions.root.beVisible()
-            }.withEndAction {
-                binding.bottomActions.root.beVisibleIf(newAlpha == 1f)
-            }.start()
+        val adapter = mPagerAdapter ?: return
+        adapter.toggleFullscreen(mIsFullScreen)
+        val newAlpha = if (mIsFullScreen) 0f else 1f
+        binding.topShadow.animate().alpha(newAlpha).start()
+        binding.bottomActions.root.animate().alpha(newAlpha).withStartAction {
+            binding.bottomActions.root.beVisible()
+        }.withEndAction {
+            binding.bottomActions.root.beVisibleIf(newAlpha == 1f)
+        }.start()
 
-            binding.mediumViewerAppbar.animate().alpha(newAlpha).withStartAction {
-                binding.mediumViewerAppbar.beVisible()
-            }.withEndAction {
-                binding.mediumViewerAppbar.beVisibleIf(newAlpha == 1f)
-            }.start()
-        }
+        binding.mediumViewerAppbar.animate().alpha(newAlpha).withStartAction {
+            binding.mediumViewerAppbar.beVisible()
+        }.withEndAction {
+            binding.mediumViewerAppbar.beVisibleIf(newAlpha == 1f)
+        }.start()
     }
 
     private fun updateActionbarTitle() {
@@ -1520,9 +1858,7 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
 
     private fun getCurrentPath() = getCurrentMedium()?.path ?: ""
 
-    override fun onPageScrolled(position: Int, positionOffset: Float, positionOffsetPixels: Int) {}
-
-    override fun onPageSelected(position: Int) {
+    private fun handlePageSelected(position: Int) {
         if (mPos != position) {
             mPos = position
             updateActionbarTitle()
@@ -1531,9 +1867,26 @@ class ViewPagerActivity : BaseViewerActivity(), ViewPager.OnPageChangeListener, 
         }
     }
 
-    override fun onPageScrollStateChanged(state: Int) {
-        if (state == ViewPager.SCROLL_STATE_IDLE && getCurrentMedium() != null) {
+    private fun handlePageScrollStateChanged(state: Int) {
+        if (state == ViewPager2.SCROLL_STATE_IDLE && getCurrentMedium() != null) {
             checkOrientation()
+            recenterWindowIfNeeded()
+        }
+    }
+
+    private fun recenterWindowIfNeeded() {
+        if (!mWindowedPaging || mIsLoadingWindow) {
+            return
+        }
+        val nearStart = mPos < VIEWPAGER_RECENTER_MARGIN && mWindowOffset > 0
+        val nearEnd = mMediaFiles.size - 1 - mPos < VIEWPAGER_RECENTER_MARGIN &&
+            mWindowOffset + mMediaFiles.size < mTotalMediaCount
+        if (nearStart || nearEnd) {
+            val currentPath = getCurrentPath()
+            if (currentPath.isNotEmpty()) {
+                mPath = currentPath
+                refreshViewPager(refetchPosition = true)
+            }
         }
     }
 

@@ -179,7 +179,14 @@ class WidgetConfigureActivity : SimpleActivity() {
             if (path != null) {
                 runOnUiThread {
                     val signature = ObjectKey(System.currentTimeMillis().toString())
-                    loadImageBase(path, binding.configImage, config.cropThumbnails, ROUNDED_CORNERS_NONE, signature)
+                    loadImageBase(
+                        path = path,
+                        target = binding.configImage,
+                        cropThumbnails = config.cropThumbnails,
+                        roundCorners = ROUNDED_CORNERS_NONE,
+                        signature = signature,
+                        requestManager = com.bumptech.glide.Glide.with(this)
+                    )
                 }
             }
         }
